@@ -6,4 +6,3 @@ service_user: www
 use_sudo: true
 deploy_bin: /usr/local/bin/laravel-deploy
 env_file: .env
-domain: shop.example.com

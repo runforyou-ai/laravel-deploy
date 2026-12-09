@@ -5,7 +5,7 @@
 ## 核心原理
 
 ```text
-客户端 / Nginx（固定静态 proxy_pass 或多机 upstream，发版全程零重载）
+外部负载均衡 / 客户端（直接对接各 Web 节点固定入口端口，发版全程零中断）
         │
         ▼ (固定入口端口)
   laravel-deploy 守护进程（Type=notify systemd 托管，发版保持运行）
@@ -67,8 +67,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/laravel-deploy-linux gith
 laravel-deploy init -t prod --deploy-bin /tmp/laravel-deploy-linux
 ```
 
-4. 生成并配置前置 Nginx（`laravel-deploy render -t prod --nginx` 在多机 `web` 节点下自动生成 `upstream` 负载均衡配置）。
-5. 执行零停机发布：
+4. 执行零停机发布：
 
 ```shell
 laravel-deploy deploy -t prod
@@ -148,7 +147,7 @@ laravel-deploy rollback -t prod [--host web-1]
 laravel-deploy logs -t prod [--host worker-1] -f -n 200
 laravel-deploy exec -t prod [--host web-1] -- route:list
 laravel-deploy run migrate -t prod [--host web-1]
-laravel-deploy render -t prod --systemd --nginx
+laravel-deploy render -t prod --systemd
 ```
 
 ## 跨平台与 Windows Server 扩展架构

@@ -5,7 +5,6 @@ service_user: omi
 use_sudo: true
 deploy_bin: /usr/local/bin/laravel-deploy
 env_file: .env
-domain: api.example.com
 
 hosts:
   - name: web-1

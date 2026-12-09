@@ -70,7 +70,7 @@ func TestStartProcessGroupRSSAndGracefulStop(t *testing.T) {
 	}
 }
 
-func TestRenderSystemdAndNginx(t *testing.T) {
+func TestRenderSystemdUnit(t *testing.T) {
 	cfg := &config.Config{
 		App:                 "omi-router",
 		Executable:          "app",
@@ -98,41 +98,6 @@ func TestRenderSystemdAndNginx(t *testing.T) {
 	for _, want := range []string{"Type=notify", "Delegate=yes", "OOMScoreAdjust=-500", "TimeoutStopSec=135s", "User=omi", "ExecReload=/usr/local/bin/laravel-deploy reload -c /srv/apps/omi-router/laravel-deploy.yaml"} {
 		if !strings.Contains(unit, want) {
 			t.Fatalf("systemd unit missing %q:\n%s", want, unit)
-		}
-	}
-
-	nginx := RenderNginxConfig(cfg, "api.omi.example.com")
-	for _, want := range []string{"server_name api.omi.example.com;", "proxy_pass http://127.0.0.1:8080;", "proxy_buffering off;"} {
-		if !strings.Contains(nginx, want) {
-			t.Fatalf("nginx config missing %q:\n%s", want, nginx)
-		}
-	}
-
-	hosts := []config.ResolvedHost{
-		{
-			Name:     "web-1",
-			Primary:  true,
-			Services: []string{"web"},
-			Target:   config.TargetConfig{Host: "deploy@10.0.0.11"},
-		},
-		{
-			Name:     "web-2",
-			Services: []string{"web"},
-			Target:   config.TargetConfig{Host: "deploy@10.0.0.12"},
-		},
-	}
-	multiNginx, err := RenderNginxForTarget(cfg, "api.omi.example.com", hosts)
-	if err != nil {
-		t.Fatalf("RenderNginxForTarget failed: %v", err)
-	}
-	for _, want := range []string{
-		"upstream omi_router_web {",
-		"server 10.0.0.11:8080;",
-		"server 10.0.0.12:8080;",
-		"proxy_pass http://omi_router_web;",
-	} {
-		if !strings.Contains(multiNginx, want) {
-			t.Fatalf("multi-host nginx config missing %q:\n%s", want, multiNginx)
 		}
 	}
 }

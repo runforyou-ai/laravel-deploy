@@ -364,9 +364,7 @@ func cmdRender(args []string, stdout, stderr io.Writer) error {
 	target := fs.String("t", "", "远程部署目标名称")
 	hostFilter := fs.String("host", "", "多机目标时指定单个节点名称")
 	wantSystemd := fs.Bool("systemd", false, "输出 systemd unit 配置")
-	wantNginx := fs.Bool("nginx", false, "输出静态 Nginx 站点配置")
 	user := fs.String("user", "", "覆盖 systemd 运行用户")
-	domain := fs.String("domain", "", "覆盖 Nginx server_name 域名")
 	deployBin := fs.String("deploy-bin", "", "覆盖 laravel-deploy 可执行文件路径")
 	configPathOpt := fs.String("config-path", "", "覆盖 unit 中使用的 laravel-deploy.yaml 路径")
 	if err := fs.Parse(args); err != nil {
@@ -377,59 +375,38 @@ func cmdRender(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if !*wantSystemd && !*wantNginx {
+	if !*wantSystemd {
 		*wantSystemd = true
 	}
 
-	if *wantSystemd {
-		renderCfg := cfg
-		if *target != "" {
-			hosts, err := cfg.ResolveHosts(*hostFilter)
-			if err != nil {
-				return err
-			}
-			renderCfg, err = cfg.ConfigForHost(hosts[0])
-			if err != nil {
-				return err
-			}
+	renderCfg := cfg
+	if *target != "" {
+		hosts, err := cfg.ResolveHosts(*hostFilter)
+		if err != nil {
+			return err
 		}
-		u := *user
-		if u == "" {
-			u = renderCfg.Target.ServiceUser
-		}
-		db := *deployBin
-		if db == "" {
-			db = renderCfg.Target.DeployBin
-		}
-		cp := *configPathOpt
-		if cp == "" && renderCfg.Target.RemoteDir != "" {
-			cp = strings.TrimRight(renderCfg.Target.RemoteDir, "/") + "/laravel-deploy.yaml"
-		}
-		fmt.Fprint(stdout, platform.RenderSystemdUnit(renderCfg, platform.SystemdOptions{
-			DeployBin:  db,
-			ConfigPath: cp,
-			User:       u,
-		}))
-	}
-	if *wantNginx {
-		d := *domain
-		if d == "" {
-			d = cfg.Target.Domain
-		}
-		if *target != "" {
-			hosts, err := cfg.ResolveHosts(*hostFilter)
-			if err != nil {
-				return err
-			}
-			nginxOut, err := platform.RenderNginxForTarget(cfg, d, hosts)
-			if err != nil {
-				return err
-			}
-			fmt.Fprint(stdout, nginxOut)
-		} else {
-			fmt.Fprint(stdout, platform.RenderNginxConfig(cfg, d))
+		renderCfg, err = cfg.ConfigForHost(hosts[0])
+		if err != nil {
+			return err
 		}
 	}
+	u := *user
+	if u == "" {
+		u = renderCfg.Target.ServiceUser
+	}
+	db := *deployBin
+	if db == "" {
+		db = renderCfg.Target.DeployBin
+	}
+	cp := *configPathOpt
+	if cp == "" && renderCfg.Target.RemoteDir != "" {
+		cp = strings.TrimRight(renderCfg.Target.RemoteDir, "/") + "/laravel-deploy.yaml"
+	}
+	fmt.Fprint(stdout, platform.RenderSystemdUnit(renderCfg, platform.SystemdOptions{
+		DeployBin:  db,
+		ConfigPath: cp,
+		User:       u,
+	}))
 	return nil
 }
 
@@ -615,8 +592,8 @@ func printUsage(w io.Writer) {
              零停机滚动发布至单机或多机节点（package 源本地构建一次，git 源远程隔离目录构建）
   logs       -t <target> [-c laravel-deploy.yaml] [--host name] [-f] [-n 100]
              通过 journalctl 查看远程 systemd 日志
-  render     [-c laravel-deploy.yaml] [-t target] [--host name] [--systemd] [--nginx]
-             输出 systemd unit 或单机/多机 upstream 静态 Nginx 配置模板
+  render     [-c laravel-deploy.yaml] [-t target] [--host name] [--systemd]
+             输出 systemd unit 配置模板
   install    [-c laravel-deploy.yaml] [--user name] [--deploy-bin path]
              在本机 Linux 写入并启用 systemd unit
   version    输出版本号

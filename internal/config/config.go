@@ -305,7 +305,6 @@ type TargetConfig struct {
 	UseSudo     bool                       `yaml:"use_sudo,omitempty"`
 	DeployBin   string                     `yaml:"deploy_bin,omitempty"`
 	EnvFile     string                     `yaml:"env_file,omitempty"`
-	Domain      string                     `yaml:"domain,omitempty"`
 	Overrides   map[string]ServiceOverride `yaml:"overrides,omitempty"`
 	Hosts       []HostConfig               `yaml:"hosts,omitempty"`
 }
@@ -519,7 +518,6 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 			UseSudo:     useSudo,
 			DeployBin:   cmp.Or(h.DeployBin, c.Target.DeployBin, "/usr/local/bin/laravel-deploy"),
 			EnvFile:     cmp.Or(h.EnvFile, c.Target.EnvFile),
-			Domain:      c.Target.Domain,
 		}
 
 		isPrimary := h.Primary || (primaryCount == 0 && i == 0)

@@ -50,7 +50,6 @@ tasks:
 	}
 	targetYAML := `remote_dir: /srv/apps/demo
 service_user: www
-domain: demo.test
 hosts:
   - name: web-1
     host: deploy@10.0.0.11
@@ -69,11 +68,11 @@ hosts:
 
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"render", "-c", cfgPath, "-t", "prod", "--systemd", "--nginx"}, &out, &errBuf); code != 0 {
+	if code := run([]string{"render", "-c", cfgPath, "-t", "prod", "--systemd"}, &out, &errBuf); code != 0 {
 		t.Fatalf("render failed: code=%d err=%s", code, errBuf.String())
 	}
 	rendered := out.String()
-	for _, want := range []string{"User=www", "TimeoutStopSec=105s", "upstream demo_web {", "server 10.0.0.11:8080;", "server 10.0.0.12:8080;", "proxy_pass http://demo_web;"} {
+	for _, want := range []string{"User=www", "TimeoutStopSec=105s", "Type=notify", "Delegate=yes"} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("render missing %q:\n%s", want, rendered)
 		}

@@ -158,7 +158,6 @@ services:
 	targetYAML := `remote_dir: /srv/apps/omi
 service_user: omi
 use_sudo: true
-domain: api.example.com
 hosts:
   - name: web-2
     host: deploy@10.0.0.12
