@@ -1,0 +1,55 @@
+# Laravel for Rust 部署配置示例（自动注入 TOKIO_WORKER_THREADS）。
+app: rust-service
+runtime: rust
+source: package
+shared_dirs:
+  - storage
+
+build:
+  os: linux
+  arch: amd64
+  binary: server
+  include:
+    - public
+  command: |
+    cargo build --release --target x86_64-unknown-linux-musl
+    cp target/x86_64-unknown-linux-musl/release/rust-service "$LARAVEL_DEPLOY_OUT/server"
+    cp -R public "$LARAVEL_DEPLOY_OUT/public"
+
+services:
+  web:
+    mode: web
+    command: ["serve"]
+    listen: 127.0.0.1:8080
+    replicas: 1
+    port_env: SERVER_PORT
+    host_env: SERVER_HOST
+    health_path: /up
+    streaming: true
+    shutdown_timeout: 60s
+    memory_limit: 512MiB
+    max_memory_restart: 768MiB
+    cpu_cores: 2
+
+  queue-high:
+    mode: worker
+    command: ["queue:work", "--queue=high"]
+    replicas: 2
+    min_ready: 2s
+    shutdown_timeout: 30s
+    cpu_cores: 1
+    nice: 5
+
+  queue-default:
+    mode: worker
+    command: ["queue:work", "--queue=default"]
+    replicas: 1
+    min_ready: 2s
+    shutdown_timeout: 30s
+    nice: 10
+
+  schedule:
+    mode: cron
+    command: ["schedule:run"]
+    shutdown_timeout: 5m
+    nice: 10

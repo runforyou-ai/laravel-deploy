@@ -1,0 +1,9 @@
+# 复制至项目 deploy/targets/prod/laravel-deploy.yaml。
+host: deploy@203.0.113.10
+ssh_port: 22
+remote_dir: /srv/apps/shop
+service_user: www
+use_sudo: true
+deploy_bin: /usr/local/bin/laravel-deploy
+env_file: .env
+domain: shop.example.com

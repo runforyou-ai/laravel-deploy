@@ -1,0 +1,67 @@
+# Laravel PHP (FrankenPHP + Octane) 部署配置示例（服务端隔离版本目录 Git 拉取构建）。
+app: shop
+runtime: php
+source: git
+executable: /usr/local/bin/frankenphp
+shared_dirs:
+  - storage
+symlink_env: true
+keep_releases: 5
+max_draining: 3
+
+git:
+  url: git@github.com:acme/shop.git
+  branch: main
+  build_commands:
+    - composer install --no-dev --optimize-autoloader --no-interaction
+    - /usr/local/bin/frankenphp php-cli artisan config:cache
+    - /usr/local/bin/frankenphp php-cli artisan route:cache
+    - /usr/local/bin/frankenphp php-cli artisan view:cache
+
+services:
+  web:
+    mode: web
+    command: ["php-cli", "artisan", "octane:frankenphp", "--host={{host}}", "--port={{port}}", "--admin-port={{admin_port}}"]
+    listen: 127.0.0.1:8080
+    replicas: 1
+    health_path: /up
+    health_timeout: 30s
+    streaming: true
+    shutdown_timeout: 60s
+    memory_limit: 1GiB
+    max_memory_restart: 1536MiB
+    cpu_cores: 2
+
+  queue-high:
+    mode: worker
+    command: ["php-cli", "artisan", "queue:work", "--queue=high", "--tries=3"]
+    replicas: 2
+    min_ready: 2s
+    shutdown_timeout: 60s
+    nice: 5
+
+  queue-default:
+    mode: worker
+    command: ["php-cli", "artisan", "queue:work", "--queue=default", "--sleep=3", "--tries=3"]
+    replicas: 1
+    min_ready: 2s
+    shutdown_timeout: 60s
+    nice: 10
+
+  schedule:
+    mode: cron
+    command: ["php-cli", "artisan", "schedule:run"]
+    shutdown_timeout: 5m
+    nice: 10
+
+hooks:
+  pre_deploy:
+    - ["php-cli", "artisan", "migrate", "--force"]
+
+tasks:
+  migrate:
+    description: 执行数据库迁移
+    app: ["php-cli", "artisan", "migrate", "--force"]
+  schedule-list:
+    description: 查看任务调度列表
+    app: ["php-cli", "artisan", "schedule:list"]

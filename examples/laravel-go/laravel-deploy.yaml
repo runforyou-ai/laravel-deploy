@@ -1,0 +1,66 @@
+# Laravel for Go 部署配置示例。
+app: omi-router
+runtime: go
+source: package
+shared_dirs:
+  - storage
+keep_releases: 5
+max_draining: 3
+memory_check_interval: 10s
+
+build:
+  os: linux
+  arch: amd64
+  binary: app
+  include:
+    - public
+  command: |
+    npm ci
+    npm run build
+    mkdir -p "$LARAVEL_DEPLOY_OUT/public"
+    CGO_ENABLED=0 GOOS="$LARAVEL_DEPLOY_OS" GOARCH="$LARAVEL_DEPLOY_ARCH" go build -trimpath -ldflags="-s -w" -o "$LARAVEL_DEPLOY_OUT/app" .
+    cp -R public/. "$LARAVEL_DEPLOY_OUT/public/"
+    rm -f "$LARAVEL_DEPLOY_OUT/public/hot"
+
+services:
+  web:
+    mode: web
+    command: ["serve"]
+    listen: 127.0.0.1:8080
+    replicas: 1
+    port_env: SERVER_PORT
+    host_env: SERVER_HOST
+    health_path: /up
+    health_timeout: 30s
+    health_interval: 200ms
+    streaming: true
+    shutdown_timeout: 120s
+    memory_limit: 512MiB
+    max_memory_restart: 800MiB
+    cpu_cores: 2
+
+  queue-high:
+    mode: worker
+    command: ["queue:work", "--queue=high", "--concurrency=4"]
+    replicas: 1
+    min_ready: 2s
+    shutdown_timeout: 60s
+    nice: 5
+
+  schedule:
+    mode: cron
+    command: ["schedule:run"]
+    shutdown_timeout: 5m
+    nice: 10
+
+hooks:
+  pre_deploy:
+    - ["migrate", "--force"]
+
+tasks:
+  migrate:
+    description: 执行数据库迁移
+    app: ["migrate", "--force"]
+  route-list:
+    description: 查看全部路由
+    app: ["route:list"]

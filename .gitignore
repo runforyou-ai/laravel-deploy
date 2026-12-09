@@ -1,0 +1,7 @@
+/laravel-deploy
+*.pkg
+*.log
+/dist/
+/tmp/
+/deploy/targets/*
+!/deploy/targets/.gitkeep
