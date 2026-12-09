@@ -25,12 +25,11 @@ const (
 	ModeWeb       = "web"
 	ModeWorker    = "worker"
 	ModeSingleton = "singleton"
-	ModeCron      = "cron"
+	ModeSchedule  = "schedule"
 
-	RuntimeGo      = "go"
-	RuntimeRust    = "rust"
-	RuntimePHP     = "php"
-	RuntimeGeneric = "generic"
+	RuntimeGo   = "go"
+	RuntimeRust = "rust"
+	RuntimePHP  = "php"
 
 	SourcePackage = "package"
 	SourceGit     = "git"
@@ -156,11 +155,34 @@ type Config struct {
 	Build               BuildConfig              `yaml:"build,omitempty"`
 	Git                 GitSourceConfig          `yaml:"git,omitempty"`
 	Services            map[string]ServiceConfig `yaml:"services"`
-	Hooks               HooksConfig              `yaml:"hooks,omitempty"`
+	Rollout             []RolloutStep            `yaml:"rollout,omitempty"`
 	Tasks               map[string]TaskConfig    `yaml:"tasks,omitempty"`
 
 	ConfigDir string       `yaml:"-"`
 	Target    TargetConfig `yaml:"-"`
+}
+
+// RolloutStep 定义发布编排流水线中的单个步骤（run 命令、单个服务或整类模式）。
+type RolloutStep struct {
+	Run     []string `yaml:"run,omitempty"`
+	On      string   `yaml:"on,omitempty"`
+	Service string   `yaml:"service,omitempty"`
+	Mode    string   `yaml:"mode,omitempty"`
+}
+
+// EffectiveRollout 返回当前配置生效的发布编排步骤列表。
+func (c *Config) EffectiveRollout() []RolloutStep {
+	if len(c.Rollout) > 0 {
+		out := make([]RolloutStep, len(c.Rollout))
+		copy(out, c.Rollout)
+		return out
+	}
+	return []RolloutStep{
+		{Mode: ModeWeb},
+		{Mode: ModeWorker},
+		{Mode: ModeSingleton},
+		{Mode: ModeSchedule},
+	}
 }
 
 // ShouldSymlinkEnv 返回是否需要在版本目录中创建指向 env_file 的 .env 软链。
@@ -212,11 +234,12 @@ type GitSourceConfig struct {
 	BuildCommands []string `yaml:"build_commands,omitempty"`
 }
 
-// ServiceConfig 定义单个托管进程或周期性任务的配置。
+// ServiceConfig 定义单个托管进程或整分钟调度任务的配置。
 type ServiceConfig struct {
 	Mode                 string            `yaml:"mode"`
 	Executable           string            `yaml:"executable,omitempty"`
 	Command              []string          `yaml:"command,omitempty"`
+	RestartCommand       []string          `yaml:"restart_command,omitempty"`
 	Env                  map[string]string `yaml:"env,omitempty"`
 	Replicas             int               `yaml:"replicas,omitempty"`
 	Listen               string            `yaml:"listen,omitempty"`
@@ -228,8 +251,6 @@ type ServiceConfig struct {
 	Streaming            *bool             `yaml:"streaming,omitempty"`
 	MinReady             Duration          `yaml:"min_ready,omitempty"`
 	WaitDrainBeforeStart *bool             `yaml:"wait_drain_before_start,omitempty"`
-	Interval             Duration          `yaml:"interval,omitempty"`
-	WithoutOverlapping   bool              `yaml:"without_overlapping,omitempty"`
 	ShutdownTimeout      Duration          `yaml:"shutdown_timeout,omitempty"`
 	MemoryLimit          ByteSize          `yaml:"memory_limit,omitempty"`
 	MaxMemoryRestart     ByteSize          `yaml:"max_memory_restart,omitempty"`
@@ -261,12 +282,6 @@ func (s ServiceConfig) TargetOOMScoreAdj() int {
 		return 0
 	}
 	return *s.OOMScoreAdj
-}
-
-// HooksConfig 定义发布前后在真实应用上执行的钩子命令参数列表。
-type HooksConfig struct {
-	PreDeploy  [][]string `yaml:"pre_deploy,omitempty"`
-	PostDeploy [][]string `yaml:"post_deploy,omitempty"`
 }
 
 // TaskConfig 定义可通过 laravel-deploy run 执行的命名任务。
@@ -322,6 +337,7 @@ type ResolvedHost struct {
 type ServiceOverride struct {
 	Executable           *string           `yaml:"executable,omitempty"`
 	Command              []string          `yaml:"command,omitempty"`
+	RestartCommand       []string          `yaml:"restart_command,omitempty"`
 	Replicas             *int              `yaml:"replicas,omitempty"`
 	Listen               *string           `yaml:"listen,omitempty"`
 	ShutdownTimeout      *Duration         `yaml:"shutdown_timeout,omitempty"`
@@ -330,8 +346,6 @@ type ServiceOverride struct {
 	CPUCores             *float64          `yaml:"cpu_cores,omitempty"`
 	Streaming            *bool             `yaml:"streaming,omitempty"`
 	WaitDrainBeforeStart *bool             `yaml:"wait_drain_before_start,omitempty"`
-	Interval             *Duration         `yaml:"interval,omitempty"`
-	WithoutOverlapping   *bool             `yaml:"without_overlapping,omitempty"`
 	Env                  map[string]string `yaml:"env,omitempty"`
 }
 
@@ -414,7 +428,7 @@ func LoadWithTarget(rootPath, targetName string) (*Config, error) {
 	return cfg, nil
 }
 
-// ResolveHosts 将单机或 hosts 列表解析为按发布顺序排列（主节点在首）的可部署节点列表。
+// ResolveHosts 将单机或 hosts 列表解析为按声明顺序排列的可部署节点列表。
 func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 	allServices := make([]string, 0, len(c.Services))
 	for name := range c.Services {
@@ -535,15 +549,11 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 			continue
 		}
 		mode := c.Services[svcName].Mode
-		if mode == ModeSingleton || mode == ModeCron {
-			slog.Warn("config: singleton or cron service enabled on multiple hosts, ensure distributed lock is configured",
+		if mode == ModeSingleton || mode == ModeSchedule {
+			slog.Warn("config: singleton or schedule service enabled on multiple hosts, ensure distributed lock is configured",
 				"service", svcName, "mode", mode, "hosts", count)
 		}
 	}
-
-	sort.SliceStable(resolved, func(i, j int) bool {
-		return resolved[i].Primary && !resolved[j].Primary
-	})
 
 	if filterName == "" {
 		return resolved, nil
@@ -556,15 +566,13 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 	return nil, fmt.Errorf("host %q not found in target %q", filterName, c.Target.Name)
 }
 
-// ConfigForHost 生成裁剪为单个节点服务集合与单机覆盖参数的独立配置副本。
+// ConfigForHost 生成裁剪为单个节点服务集合、发布编排与覆盖参数的独立配置副本。
 func (c *Config) ConfigForHost(rh ResolvedHost) (*Config, error) {
 	clone := *c
 	clone.Target = rh.Target
-	if !rh.Primary {
-		clone.Hooks = HooksConfig{}
-	}
 
 	allowed := make(map[string]ServiceConfig, len(rh.Services))
+	modeSet := make(map[string]bool)
 	for _, svcName := range rh.Services {
 		svc, ok := c.Services[svcName]
 		if !ok {
@@ -575,7 +583,36 @@ func (c *Config) ConfigForHost(rh ResolvedHost) (*Config, error) {
 	if err := applyOverrides(allowed, rh.Overrides, fmt.Sprintf("host %q", rh.Name)); err != nil {
 		return nil, err
 	}
+	for _, svc := range allowed {
+		modeSet[svc.Mode] = true
+	}
 	clone.Services = allowed
+
+	if len(c.Rollout) > 0 {
+		var filtered []RolloutStep
+		for _, step := range c.Rollout {
+			switch {
+			case len(step.Run) > 0:
+				if step.On == "all" || rh.Primary {
+					stepCopy := step
+					stepCopy.Run = append([]string(nil), step.Run...)
+					filtered = append(filtered, stepCopy)
+				}
+			case step.Service != "":
+				if _, ok := allowed[step.Service]; ok {
+					filtered = append(filtered, step)
+				}
+			case step.Mode != "":
+				if modeSet[step.Mode] {
+					filtered = append(filtered, step)
+				}
+			}
+		}
+		clone.Rollout = filtered
+	} else {
+		clone.Rollout = nil
+	}
+
 	if len(clone.Services) > 0 {
 		if err := clone.Validate(); err != nil {
 			return nil, err
@@ -598,6 +635,12 @@ func (c *Config) RenderRemoteYAML(remoteDir string, hasRemoteEnv bool) ([]byte, 
 	remoteCfg.Build = BuildConfig{}
 	remoteCfg.Tasks = nil
 
+	if len(c.Rollout) > 0 {
+		remoteCfg.Rollout = append([]RolloutStep(nil), c.Rollout...)
+	} else {
+		remoteCfg.Rollout = nil
+	}
+
 	services := make(map[string]ServiceConfig, len(c.Services))
 	for name, svc := range c.Services {
 		services[name] = svc
@@ -618,6 +661,9 @@ func applyOverrides(services map[string]ServiceConfig, overrides map[string]Serv
 		}
 		if len(ov.Command) > 0 {
 			svc.Command = append([]string(nil), ov.Command...)
+		}
+		if len(ov.RestartCommand) > 0 {
+			svc.RestartCommand = append([]string(nil), ov.RestartCommand...)
 		}
 		if ov.Replicas != nil {
 			svc.Replicas = *ov.Replicas
@@ -644,12 +690,6 @@ func applyOverrides(services map[string]ServiceConfig, overrides map[string]Serv
 		if ov.WaitDrainBeforeStart != nil {
 			v := *ov.WaitDrainBeforeStart
 			svc.WaitDrainBeforeStart = &v
-		}
-		if ov.Interval != nil {
-			svc.Interval = *ov.Interval
-		}
-		if ov.WithoutOverlapping != nil {
-			svc.WithoutOverlapping = *ov.WithoutOverlapping
 		}
 		if len(ov.Env) > 0 {
 			if svc.Env == nil {
@@ -719,7 +759,7 @@ func (c *Config) applyDefaults() {
 			svc.Replicas = 1
 		}
 		if svc.ShutdownTimeout == 0 {
-			if svc.Mode == ModeCron {
+			if svc.Mode == ModeSchedule {
 				svc.ShutdownTimeout = Duration(5 * time.Minute)
 			} else {
 				svc.ShutdownTimeout = Duration(30 * time.Second)
@@ -745,9 +785,6 @@ func (c *Config) applyDefaults() {
 		if (svc.Mode == ModeWorker || svc.Mode == ModeSingleton) && svc.MinReady == 0 {
 			svc.MinReady = Duration(2 * time.Second)
 		}
-		if svc.Mode == ModeCron && svc.Interval == 0 {
-			svc.Interval = Duration(time.Minute)
-		}
 		c.Services[name] = svc
 	}
 }
@@ -758,9 +795,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid app name %q: must match %s", c.App, validAppName.String())
 	}
 	switch c.Runtime {
-	case "", RuntimeGo, RuntimeRust, RuntimePHP, RuntimeGeneric:
+	case "", RuntimeGo, RuntimeRust, RuntimePHP:
 	default:
-		return fmt.Errorf("unsupported runtime %q", c.Runtime)
+		return fmt.Errorf("unsupported runtime %q (expected go, rust, or php)", c.Runtime)
 	}
 	switch c.Source {
 	case "", SourcePackage, SourceGit:
@@ -806,6 +843,9 @@ func (c *Config) Validate() error {
 		if cmp.Or(svc.Executable, c.Executable, c.Build.Binary) == "" {
 			return fmt.Errorf("service %q requires executable (set top-level executable, service executable, or build.binary)", name)
 		}
+		if len(svc.RestartCommand) > 0 && svc.Mode != ModeWorker {
+			return fmt.Errorf("service %q restart_command is only supported for worker mode", name)
+		}
 		switch svc.Mode {
 		case ModeWeb:
 			if svc.Listen == "" {
@@ -829,12 +869,9 @@ func (c *Config) Validate() error {
 			if svc.Replicas != 1 {
 				return fmt.Errorf("service %q (singleton) must have replicas = 1, got %d", name, svc.Replicas)
 			}
-		case ModeCron:
+		case ModeSchedule:
 			if svc.Replicas != 1 {
-				return fmt.Errorf("service %q (cron) must have replicas = 1, got %d", name, svc.Replicas)
-			}
-			if svc.Interval.Std() <= 0 {
-				return fmt.Errorf("service %q (cron) interval must be positive", name)
+				return fmt.Errorf("service %q (schedule) must have replicas = 1, got %d", name, svc.Replicas)
 			}
 		default:
 			return fmt.Errorf("service %q has unsupported mode %q", name, svc.Mode)
@@ -857,6 +894,10 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if err := c.validateRollout(); err != nil {
+		return err
+	}
+
 	for name, task := range c.Tasks {
 		kinds := 0
 		if len(task.App) > 0 {
@@ -873,6 +914,80 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	return nil
+}
+
+func (c *Config) validateRollout() error {
+	if len(c.Rollout) == 0 {
+		return nil
+	}
+	covered := make(map[string]struct{}, len(c.Services))
+	seenModes := make(map[string]struct{})
+	for i, step := range c.Rollout {
+		kinds := 0
+		if len(step.Run) > 0 {
+			kinds++
+		}
+		if step.Service != "" {
+			kinds++
+		}
+		if step.Mode != "" {
+			kinds++
+		}
+		if kinds != 1 {
+			return fmt.Errorf("rollout[%d] must set exactly one of run, service, or mode", i)
+		}
+		if len(step.Run) > 0 {
+			switch step.On {
+			case "", "primary", "all":
+			default:
+				return fmt.Errorf("rollout[%d] has unsupported on=%q (expected primary or all)", i, step.On)
+			}
+			continue
+		}
+		if step.On != "" {
+			return fmt.Errorf("rollout[%d] only supports 'on' with 'run'", i)
+		}
+		if step.Service != "" {
+			if _, ok := c.Services[step.Service]; !ok {
+				return fmt.Errorf("rollout[%d] references unknown service %q", i, step.Service)
+			}
+			if _, dup := covered[step.Service]; dup {
+				return fmt.Errorf("rollout[%d] duplicates service %q", i, step.Service)
+			}
+			covered[step.Service] = struct{}{}
+			continue
+		}
+		switch step.Mode {
+		case ModeWeb, ModeWorker, ModeSingleton, ModeSchedule:
+		default:
+			return fmt.Errorf("rollout[%d] has unsupported mode %q", i, step.Mode)
+		}
+		if _, dup := seenModes[step.Mode]; dup {
+			return fmt.Errorf("rollout[%d] duplicates mode %q", i, step.Mode)
+		}
+		seenModes[step.Mode] = struct{}{}
+		for name, svc := range c.Services {
+			if svc.Mode != step.Mode {
+				continue
+			}
+			if _, dup := covered[name]; dup {
+				return fmt.Errorf("rollout[%d] mode %q overlaps with earlier service %q", i, step.Mode, name)
+			}
+			covered[name] = struct{}{}
+		}
+	}
+
+	var missing []string
+	for name := range c.Services {
+		if _, ok := covered[name]; !ok {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		return fmt.Errorf("rollout omits services %v", missing)
+	}
 	return nil
 }
 

@@ -8,12 +8,12 @@ import (
 	"testing"
 )
 
-func TestCLIHelpVersionRenderMultiHostAndErrors(t *testing.T) {
+func TestCLIHelpVersionRenderAndErrors(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	if code := run([]string{"help"}, &out, &errBuf); code != 0 {
 		t.Fatalf("help exit code = %d, err = %s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "FrankenPHP Octane") {
+	if !strings.Contains(out.String(), "FrankenPHP Octane") || !strings.Contains(out.String(), "restart") {
 		t.Fatalf("unexpected help output: %s", out.String())
 	}
 
@@ -26,6 +26,10 @@ func TestCLIHelpVersionRenderMultiHostAndErrors(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "laravel-deploy.yaml")
 	cfgYAML := `app: demo
+rollout:
+  - run: ["migrate", "--force"]
+  - mode: web
+  - mode: schedule
 services:
   web:
     mode: web
@@ -33,7 +37,7 @@ services:
     listen: 127.0.0.1:8080
     shutdown_timeout: 90s
   schedule:
-    mode: cron
+    mode: schedule
     command: ["schedule:run"]
 tasks:
   migrate:
@@ -82,6 +86,12 @@ hosts:
 	errBuf.Reset()
 	if code := run([]string{"run", "-c", cfgPath}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "migrate") {
 		t.Fatalf("run list failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"restart", "-c", cfgPath}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected restart without -t to exit 1, got %d", code)
 	}
 
 	out.Reset()

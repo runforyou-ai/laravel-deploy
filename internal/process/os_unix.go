@@ -1,6 +1,6 @@
 //go:build unix
 
-package platform
+package process
 
 import (
 	"errors"
@@ -20,8 +20,8 @@ type unixProcess struct {
 	waitErr  error
 }
 
-// StartProcess 在独立进程组中启动子进程并应用操作系统资源限制。
-func StartProcess(opts StartOptions) (Process, error) {
+// StartOSProcess 在独立进程组中启动子进程并应用操作系统资源限制。
+func StartOSProcess(opts StartOptions) (OSProcess, error) {
 	cmd := exec.Command(opts.BinaryPath, opts.Args...)
 	cmd.Dir = opts.WorkDir
 	cmd.Env = opts.Env
@@ -32,13 +32,13 @@ func StartProcess(opts StartOptions) (Process, error) {
 	}
 
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("platform: start %s: %w", opts.BinaryPath, err)
+		return nil, fmt.Errorf("process: start %s: %w", opts.BinaryPath, err)
 	}
 
 	pid := cmd.Process.Pid
 	if opts.Nice != 0 {
 		if err := syscall.Setpriority(syscall.PRIO_PROCESS, pid, opts.Nice); err != nil {
-			slog.Warn("platform: set process priority failed", "pid", pid, "nice", opts.Nice, "error", err)
+			slog.Warn("process: set priority failed", "pid", pid, "nice", opts.Nice, "error", err)
 		}
 	}
 

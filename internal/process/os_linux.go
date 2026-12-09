@@ -1,6 +1,6 @@
 //go:build linux
 
-package platform
+package process
 
 import (
 	"fmt"
@@ -8,12 +8,9 @@ import (
 	"math"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-
-	"github.com/runforyou-ai/laravel-deploy/internal/config"
 )
 
 type osLimitsHandle struct {
@@ -23,7 +20,7 @@ type osLimitsHandle struct {
 func applyOSLimits(pid int, opts StartOptions) *osLimitsHandle {
 	oomPath := fmt.Sprintf("/proc/%d/oom_score_adj", pid)
 	if err := os.WriteFile(oomPath, []byte(strconv.Itoa(opts.OOMScoreAdj)), 0o644); err != nil {
-		slog.Warn("platform: write oom_score_adj failed", "pid", pid, "value", opts.OOMScoreAdj, "error", err)
+		slog.Warn("process: write oom_score_adj failed", "pid", pid, "value", opts.OOMScoreAdj, "error", err)
 	}
 
 	if opts.MemoryLimitBytes <= 0 && opts.CPUCores <= 0 {
@@ -32,7 +29,7 @@ func applyOSLimits(pid int, opts StartOptions) *osLimitsHandle {
 
 	cgDir, err := setupCgroupV2(pid, opts)
 	if err != nil {
-		slog.Warn("platform: cgroup v2 limits skipped", "pid", pid, "error", err)
+		slog.Warn("process: cgroup v2 limits skipped", "pid", pid, "error", err)
 		return nil
 	}
 	return &osLimitsHandle{cgroupDir: cgDir}
@@ -91,7 +88,7 @@ func setupCgroupV2(pid int, opts StartOptions) (string, error) {
 	}
 	if opts.MemoryLimitBytes > 0 {
 		if err := os.WriteFile(filepath.Join(childDir, "memory.max"), []byte(strconv.FormatInt(opts.MemoryLimitBytes, 10)), 0o644); err != nil {
-			slog.Warn("platform: write cgroup memory.max failed", "dir", childDir, "error", err)
+			slog.Warn("process: write cgroup memory.max failed", "dir", childDir, "error", err)
 		}
 	}
 	if opts.CPUCores > 0 {
@@ -100,7 +97,7 @@ func setupCgroupV2(pid int, opts StartOptions) (string, error) {
 			quota = 1000
 		}
 		if err := os.WriteFile(filepath.Join(childDir, "cpu.max"), []byte(fmt.Sprintf("%d 100000", quota)), 0o644); err != nil {
-			slog.Warn("platform: write cgroup cpu.max failed", "dir", childDir, "error", err)
+			slog.Warn("process: write cgroup cpu.max failed", "dir", childDir, "error", err)
 		}
 	}
 	return childDir, nil
@@ -210,20 +207,4 @@ func sdNotify(state string) error {
 	defer conn.Close()
 	_, err = conn.Write([]byte(state + "\n"))
 	return err
-}
-
-// InstallSystemdUnit 将渲染后的 systemd unit 写入系统目录并设为开机自启。
-func InstallSystemdUnit(cfg *config.Config, opt SystemdOptions) (string, error) {
-	content := RenderSystemdUnit(cfg, opt)
-	unitPath := fmt.Sprintf("/etc/systemd/system/%s.service", cfg.App)
-	if err := os.WriteFile(unitPath, []byte(content), 0o644); err != nil {
-		return "", fmt.Errorf("platform: write %s: %w", unitPath, err)
-	}
-	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
-		return "", fmt.Errorf("platform: systemctl daemon-reload: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	if out, err := exec.Command("systemctl", "enable", cfg.App+".service").CombinedOutput(); err != nil {
-		return "", fmt.Errorf("platform: systemctl enable: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	return unitPath, nil
 }

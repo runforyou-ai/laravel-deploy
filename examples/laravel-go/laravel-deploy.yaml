@@ -22,6 +22,12 @@ build:
     cp -R public/. "$LARAVEL_DEPLOY_OUT/public/"
     rm -f "$LARAVEL_DEPLOY_OUT/public/hot"
 
+rollout:
+  - run: ["migrate", "--force"]
+  - mode: web
+  - service: queue-high
+  - mode: schedule
+
 services:
   web:
     mode: web
@@ -42,20 +48,17 @@ services:
   queue-high:
     mode: worker
     command: ["queue:work", "--queue=high", "--concurrency=4"]
+    restart_command: ["queue:restart"]
     replicas: 1
     min_ready: 2s
     shutdown_timeout: 60s
     nice: 5
 
   schedule:
-    mode: cron
+    mode: schedule
     command: ["schedule:run"]
     shutdown_timeout: 5m
     nice: 10
-
-hooks:
-  pre_deploy:
-    - ["migrate", "--force"]
 
 tasks:
   migrate:

@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func TestLoadGoDefaultsSharedDirsAndCron(t *testing.T) {
+func TestLoadGoDefaultsSharedDirsAndSchedule(t *testing.T) {
 	dir := t.TempDir()
 	yamlText := `app: omi-router
 env_file: .env.prod
@@ -26,17 +26,21 @@ services:
   queue-high:
     mode: worker
     command: ["queue:work", "--queue=high"]
+    restart_command: ["queue:restart"]
     replicas: 2
   queue-low:
     mode: worker
     command: ["queue:work", "--queue=low"]
     replicas: 1
   schedule:
-    mode: cron
+    mode: schedule
     command: ["schedule:run"]
-hooks:
-  pre_deploy:
-    - ["migrate", "--force"]
+rollout:
+  - run: ["migrate", "--force"]
+  - mode: web
+  - service: queue-high
+  - service: queue-low
+  - mode: schedule
 tasks:
   migrate:
     description: 执行迁移
@@ -61,12 +65,12 @@ tasks:
 	if cfg.CurrentLink != filepath.Join(dir, "current") {
 		t.Fatalf("unexpected CurrentLink: %s", cfg.CurrentLink)
 	}
-	cronSvc := cfg.Services["schedule"]
-	if cronSvc.Interval.Std() != time.Minute || cronSvc.ShutdownTimeout.Std() != 5*time.Minute {
-		t.Fatalf("unexpected cron defaults: %+v", cronSvc)
+	schedSvc := cfg.Services["schedule"]
+	if schedSvc.ShutdownTimeout.Std() != 5*time.Minute {
+		t.Fatalf("unexpected schedule shutdown timeout: %v", schedSvc.ShutdownTimeout.Std())
 	}
-	if cronSvc.WithoutOverlapping {
-		t.Fatal("expected cron without_overlapping default false")
+	if len(cfg.Services["queue-high"].RestartCommand) != 1 || cfg.Services["queue-high"].RestartCommand[0] != "queue:restart" {
+		t.Fatalf("unexpected restart_command: %+v", cfg.Services["queue-high"].RestartCommand)
 	}
 }
 
@@ -88,8 +92,13 @@ services:
     mode: web
     command: ["php-cli", "artisan", "octane:frankenphp", "--host={{host}}", "--port={{port}}", "--admin-port={{admin_port}}"]
     listen: 127.0.0.1:8080
+  queue:
+    mode: worker
+    command: ["php-cli", "artisan", "queue:work"]
+    restart_command: ["php-cli", "artisan", "queue:restart"]
+    replicas: 5
   schedule:
-    mode: cron
+    mode: schedule
     command: ["php-cli", "artisan", "schedule:run"]
 `
 	phpPath := filepath.Join(dir, "php.yaml")
@@ -102,6 +111,9 @@ services:
 	}
 	if !phpCfg.ShouldSymlinkEnv() {
 		t.Fatal("expected php runtime symlink_env default true")
+	}
+	if len(phpCfg.EffectiveRollout()) != 4 {
+		t.Fatalf("expected default 4-mode rollout, got %+v", phpCfg.EffectiveRollout())
 	}
 
 	rustYAML := `app: rust-api
@@ -129,12 +141,16 @@ services:
 	}
 }
 
-func TestLoadWithMultiHostsTopologyAndConfigForHost(t *testing.T) {
+func TestLoadWithMultiHostsDeclaredOrderAndRolloutTrim(t *testing.T) {
 	dir := t.TempDir()
 	rootYAML := `app: omi
-hooks:
-  pre_deploy:
-    - ["migrate", "--force"]
+rollout:
+  - run: ["migrate", "--force"]
+  - mode: web
+  - service: queue-high
+  - mode: schedule
+  - run: ["cache:warm"]
+    on: all
 services:
   web:
     mode: web
@@ -144,7 +160,7 @@ services:
     mode: worker
     command: ["queue:work", "--queue=high"]
   schedule:
-    mode: cron
+    mode: schedule
     command: ["schedule:run"]
 `
 	if err := os.WriteFile(filepath.Join(dir, "laravel-deploy.yaml"), []byte(rootYAML), 0o644); err != nil {
@@ -189,43 +205,42 @@ hosts:
 	if len(hosts) != 3 {
 		t.Fatalf("expected 3 hosts, got %d", len(hosts))
 	}
-	// 主节点排在首位。
-	if hosts[0].Name != "web-1" || !hosts[0].Primary {
-		t.Fatalf("expected web-1 primary first, got %+v", hosts[0])
-	}
-	if hosts[1].Name != "web-2" || hosts[2].Name != "worker-1" {
-		t.Fatalf("unexpected host ordering: %s, %s, %s", hosts[0].Name, hosts[1].Name, hosts[2].Name)
+	// 严格保持 YAML 声明顺序（web-2 -> web-1 -> worker-1）。
+	if hosts[0].Name != "web-2" || hosts[0].Primary || hosts[1].Name != "web-1" || !hosts[1].Primary || hosts[2].Name != "worker-1" {
+		t.Fatalf("unexpected host ordering/primary flags: %+v", hosts)
 	}
 
-	web1Cfg, err := cfg.ConfigForHost(hosts[0])
+	web2Cfg, err := cfg.ConfigForHost(hosts[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(web1Cfg.Services) != 1 || len(web1Cfg.Hooks.PreDeploy) != 1 {
-		t.Fatalf("primary host should keep web service and pre_deploy hooks: svcs=%d hooks=%d", len(web1Cfg.Services), len(web1Cfg.Hooks.PreDeploy))
+	// 非 primary 节点去掉 on:primary 的 migrate，保留 mode:web 与 on:all 的 cache:warm。
+	if web2Cfg.Services["web"].Replicas != 2 || len(web2Cfg.Rollout) != 2 || web2Cfg.Rollout[0].Mode != ModeWeb || web2Cfg.Rollout[1].Run[0] != "cache:warm" {
+		t.Fatalf("unexpected web-2 trimmed config: svcs=%+v rollout=%+v", web2Cfg.Services, web2Cfg.Rollout)
 	}
 
-	web2Cfg, err := cfg.ConfigForHost(hosts[1])
+	web1Cfg, err := cfg.ConfigForHost(hosts[1])
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(web2Cfg.Hooks.PreDeploy) != 0 || web2Cfg.Services["web"].Replicas != 2 {
-		t.Fatalf("secondary host should strip hooks and apply host overrides: hooks=%d replicas=%d", len(web2Cfg.Hooks.PreDeploy), web2Cfg.Services["web"].Replicas)
+	// primary 节点保留 migrate、mode:web 与 cache:warm。
+	if len(web1Cfg.Rollout) != 3 || web1Cfg.Rollout[0].Run[0] != "migrate" {
+		t.Fatalf("unexpected web-1 trimmed rollout: %+v", web1Cfg.Rollout)
 	}
 
 	worker1Cfg, err := cfg.ConfigForHost(hosts[2])
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(worker1Cfg.Services) != 2 || worker1Cfg.Services["web"].Mode != "" {
-		t.Fatalf("worker-1 should only keep queue-high and schedule: %+v", worker1Cfg.Services)
+	if len(worker1Cfg.Services) != 2 || len(worker1Cfg.Rollout) != 3 {
+		t.Fatalf("worker-1 should keep queue-high/schedule rollout + on:all: svcs=%+v rollout=%+v", worker1Cfg.Services, worker1Cfg.Rollout)
 	}
 
 	remoteYAML, err := worker1Cfg.RenderRemoteYAML("/srv/apps/omi", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(remoteYAML), "pre_deploy") || !strings.Contains(string(remoteYAML), "queue-high") {
+	if strings.Contains(string(remoteYAML), "migrate") || !strings.Contains(string(remoteYAML), "queue-high") {
 		t.Fatalf("unexpected worker-1 remote YAML:\n%s", remoteYAML)
 	}
 
@@ -245,20 +260,32 @@ func TestValidationErrors(t *testing.T) {
 			yaml: "app: demo\nunknown_key: 1\nservices:\n  web:\n    mode: web\n    listen: 127.0.0.1:8080\n",
 		},
 		{
-			name: "invalid runtime",
-			yaml: "app: demo\nruntime: python\nservices:\n  web:\n    mode: web\n    listen: 127.0.0.1:8080\n",
+			name: "generic runtime removed",
+			yaml: "app: demo\nruntime: generic\nservices:\n  web:\n    mode: web\n    listen: 127.0.0.1:8080\n",
 		},
 		{
 			name: "git missing url",
 			yaml: "app: demo\nsource: git\nexecutable: /usr/bin/app\nservices:\n  web:\n    mode: web\n    listen: 127.0.0.1:8080\n",
 		},
 		{
-			name: "cron replicas > 1",
-			yaml: "app: demo\nservices:\n  c:\n    mode: cron\n    replicas: 2\n",
+			name: "schedule replicas > 1",
+			yaml: "app: demo\nservices:\n  s:\n    mode: schedule\n    replicas: 2\n",
 		},
 		{
-			name: "cron negative interval",
-			yaml: "app: demo\nservices:\n  c:\n    mode: cron\n    interval: -1s\n",
+			name: "restart_command on web rejected",
+			yaml: "app: demo\nservices:\n  web:\n    mode: web\n    listen: 127.0.0.1:8080\n    restart_command: [\"queue:restart\"]\n",
+		},
+		{
+			name: "rollout omits service",
+			yaml: "app: demo\nrollout:\n  - mode: web\nservices:\n  web:\n    mode: web\n    listen: 127.0.0.1:8080\n  q:\n    mode: worker\n",
+		},
+		{
+			name: "rollout overlaps service and mode",
+			yaml: "app: demo\nrollout:\n  - service: q\n  - mode: worker\nservices:\n  q:\n    mode: worker\n",
+		},
+		{
+			name: "rollout invalid on",
+			yaml: "app: demo\nrollout:\n  - service: web\n    on: all\nservices:\n  web:\n    mode: web\n    listen: 127.0.0.1:8080\n",
 		},
 	}
 

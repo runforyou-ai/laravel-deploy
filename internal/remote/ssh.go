@@ -1,4 +1,4 @@
-package deploy
+package remote
 
 import (
 	"bytes"
@@ -13,27 +13,14 @@ import (
 	"github.com/runforyou-ai/laravel-deploy/internal/config"
 )
 
-// Runner 抽象本地命令、SSH 远程命令与文件上传操作。
+// Runner 抽象 SSH 远程命令与 SCP 文件上传操作。
 type Runner interface {
-	RunLocal(ctx context.Context, dir string, env []string, command string) error
 	RunSSH(ctx context.Context, target config.TargetConfig, command string, stdout, stderr io.Writer) error
 	Upload(ctx context.Context, target config.TargetConfig, localPath, remotePath string) error
 }
 
-// ExecRunner 使用本机 shell、ssh 与 scp 可执行文件实现 Runner。
+// ExecRunner 使用本机 ssh 与 scp 可执行文件实现 Runner。
 type ExecRunner struct{}
-
-// RunLocal 在本机执行构建或钩子 shell 命令。
-func (ExecRunner) RunLocal(ctx context.Context, dir string, env []string, command string) error {
-	cmd := exec.CommandContext(ctx, "sh", "-c", command)
-	cmd.Dir = dir
-	if len(env) > 0 {
-		cmd.Env = append(os.Environ(), env...)
-	}
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
-}
 
 // RunSSH 通过 ssh 在目标主机上执行命令并透传输出。
 func (ExecRunner) RunSSH(ctx context.Context, target config.TargetConfig, command string, stdout, stderr io.Writer) error {
@@ -90,4 +77,17 @@ func ShellJoin(parts []string) string {
 		quoted[i] = ShellQuote(p)
 	}
 	return strings.Join(quoted, " ")
+}
+
+func runSSHChecked(ctx context.Context, r Runner, target config.TargetConfig, cmd string) error {
+	var stderr bytes.Buffer
+	err := r.RunSSH(ctx, target, cmd, os.Stdout, &stderr)
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	}
+	return nil
 }

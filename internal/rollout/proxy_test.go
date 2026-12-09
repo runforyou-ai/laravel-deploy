@@ -1,4 +1,4 @@
-package proxy
+package rollout
 
 import (
 	"bufio"
@@ -169,7 +169,6 @@ func TestSSESurvivesSwapAndClientAbortZeroesInFlight(t *testing.T) {
 	}
 
 	<-sseStarted
-	// 切流到 v2：新请求直接走 v2，旧 SSE 继续走 v1。
 	srv.Router.Swap([]*Backend{b2})
 
 	newResp, err := http.Get("http://" + srv.Addr + "/next")
@@ -200,7 +199,7 @@ func TestSSESurvivesSwapAndClientAbortZeroesInFlight(t *testing.T) {
 		t.Fatalf("expected b1 inFlight=0 after SSE ends, got %d", b1.InFlight())
 	}
 
-	// 验证客户端中途断开（触发 ErrAbortHandler）时计数精确归零。
+	// 验证客户端中途断开时计数精确归零。
 	abortBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher := w.(http.Flusher)
@@ -241,7 +240,7 @@ func TestSSESurvivesSwapAndClientAbortZeroesInFlight(t *testing.T) {
 	}
 }
 
-func TestNginxForwardedHeadersAndRoundRobin(t *testing.T) {
+func TestForwardedHeadersAndRoundRobin(t *testing.T) {
 	pool := NewBufferPool()
 	srv, err := NewServer("127.0.0.1:0")
 	if err != nil {
@@ -297,5 +296,14 @@ func TestNginxForwardedHeadersAndRoundRobin(t *testing.T) {
 	}
 	if !seen["r1"] || !seen["r2"] {
 		t.Fatalf("expected round-robin across r1 and r2, got %v", seen)
+	}
+}
+
+func TestAlignNextMinute(t *testing.T) {
+	base := time.Date(2026, 12, 10, 5, 18, 27, 450000000, time.UTC)
+	got := alignNextMinute(base)
+	want := time.Date(2026, 12, 10, 5, 19, 0, 0, time.UTC)
+	if !got.Equal(want) {
+		t.Fatalf("expected %v, got %v", want, got)
 	}
 }

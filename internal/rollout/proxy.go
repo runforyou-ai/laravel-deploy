@@ -1,4 +1,4 @@
-package proxy
+package rollout
 
 import (
 	"context"
@@ -61,7 +61,7 @@ type Backend struct {
 func NewBackend(id, addr string, streaming bool, pool *BufferPool) (*Backend, error) {
 	targetURL, err := url.Parse("http://" + addr)
 	if err != nil {
-		return nil, fmt.Errorf("proxy: invalid backend addr %q: %w", addr, err)
+		return nil, fmt.Errorf("rollout: invalid backend addr %q: %w", addr, err)
 	}
 
 	transport := &http.Transport{
@@ -113,10 +113,10 @@ func NewBackend(id, addr string, streaming bool, pool *BufferPool) (*Backend, er
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, proxyErr error) {
 			if errors.Is(proxyErr, context.Canceled) {
-				slog.Debug("proxy: client canceled request", "backend", id, "path", r.URL.Path)
+				slog.Debug("rollout: client canceled request", "backend", id, "path", r.URL.Path)
 				return
 			}
-			slog.Warn("proxy: backend error", "backend", id, "addr", addr, "path", r.URL.Path, "error", proxyErr)
+			slog.Warn("rollout: backend proxy error", "backend", id, "addr", addr, "path", r.URL.Path, "error", proxyErr)
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
@@ -132,6 +132,11 @@ func NewBackend(id, addr string, streaming bool, pool *BufferPool) (*Backend, er
 // InFlight 返回当前正在该后端上处理的请求数量。
 func (b *Backend) InFlight() int64 {
 	return b.inFlight.Load()
+}
+
+// CloseIdleConnections 关闭指向该后端的空闲长连接。
+func (b *Backend) CloseIdleConnections() {
+	b.Transport.CloseIdleConnections()
 }
 
 // WaitDrain 等待该后端上的全部活跃请求完成，或直到 ctx 超时取消。
@@ -250,7 +255,7 @@ type Server struct {
 func NewServer(listenAddr string) (*Server, error) {
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
-		return nil, fmt.Errorf("proxy: listen %s: %w", listenAddr, err)
+		return nil, fmt.Errorf("rollout: listen %s: %w", listenAddr, err)
 	}
 	router := NewRouter()
 	// 保持整请求流式传输不断开，支持 AI SSE 长流式响应与大文件传输。
@@ -258,7 +263,6 @@ func NewServer(listenAddr string) (*Server, error) {
 		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
-		MaxHeaderBytes:    1 << 20,
 	}
 	return &Server{
 		Addr:     ln.Addr().String(),
@@ -277,7 +281,7 @@ func (s *Server) Serve() error {
 	return err
 }
 
-// Shutdown 停止接收新连接并等待前端正在转发的请求收尾。
+// Shutdown 优雅关闭前端代理监听并等待已有请求排空完成。
 func (s *Server) Shutdown(ctx context.Context) error {
 	return s.HTTP.Shutdown(ctx)
 }

@@ -18,11 +18,11 @@ import (
 
 	"github.com/runforyou-ai/laravel-deploy/internal/config"
 	"github.com/runforyou-ai/laravel-deploy/internal/daemon"
-	"github.com/runforyou-ai/laravel-deploy/internal/deploy"
-	"github.com/runforyou-ai/laravel-deploy/internal/platform"
+	"github.com/runforyou-ai/laravel-deploy/internal/project"
+	"github.com/runforyou-ai/laravel-deploy/internal/remote"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -61,6 +61,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = cmdReload(ctx, rest, stdout, stderr)
 	case "rollback":
 		err = cmdRollback(ctx, rest, stdout, stderr)
+	case "restart":
+		err = cmdRestart(ctx, rest, stdout, stderr)
 	case "status":
 		err = cmdStatus(ctx, rest, stdout, stderr)
 	case "exec":
@@ -113,7 +115,7 @@ func cmdPack(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	if err != nil {
 		return err
 	}
-	meta, writtenPath, err := deploy.NewDeployer(nil).BuildAndPack(ctx, cfg, deploy.PackOptions{
+	meta, writtenPath, err := project.BuildAndPack(ctx, cfg, project.BuildPackOptions{
 		OutputPath: *outPath,
 		GitHash:    *gitHash,
 		SkipBuild:  *skipBuild,
@@ -155,7 +157,7 @@ func cmdReload(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return err
 	}
 	if *target != "" {
-		return deploy.NewDeployer(nil).RemoteReloadHosts(ctx, cfg, *hostFilter, *pkgPath, *gitRef)
+		return remote.NewDeployer(nil).RemoteReloadHosts(ctx, cfg, *hostFilter, *pkgPath, *gitRef)
 	}
 
 	client, err := daemon.NewClient(cfg.AdminFile())
@@ -188,7 +190,7 @@ func cmdRollback(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		return err
 	}
 	if *target != "" {
-		return deploy.NewDeployer(nil).RemoteRollbackHosts(ctx, cfg, *hostFilter, *releaseID)
+		return remote.NewDeployer(nil).RemoteRollbackHosts(ctx, cfg, *hostFilter, *releaseID)
 	}
 
 	client, err := daemon.NewClient(cfg.AdminFile())
@@ -200,6 +202,29 @@ func cmdRollback(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		return err
 	}
 	fmt.Fprintf(stdout, "零停机回滚完成: %s (耗时 %dms)\n", resp.ReleaseID, resp.DurationMs)
+	return nil
+}
+
+func cmdRestart(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("restart", stderr)
+	cfgPath := fs.String("c", "laravel-deploy.yaml", "配置文件路径")
+	target := fs.String("t", "", "远程部署目标名称（必填）")
+	hostFilter := fs.String("host", "", "多机目标时指定单个节点名称")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *target == "" {
+		return errors.New("restart 需要通过 -t <target> 指定远程部署目标")
+	}
+
+	cfg, err := config.LoadWithTarget(*cfgPath, *target)
+	if err != nil {
+		return err
+	}
+	if err := remote.NewDeployer(nil).RemoteRestartHosts(ctx, cfg, *hostFilter); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "远程目标 %s systemd 服务重启完成。\n", *target)
 	return nil
 }
 
@@ -219,7 +244,7 @@ func cmdStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 
 	if *target != "" {
-		results, err := deploy.NewDeployer(nil).RemoteStatusHosts(ctx, cfg, *hostFilter)
+		results, err := remote.NewDeployer(nil).RemoteStatusHosts(ctx, cfg, *hostFilter)
 		if err != nil {
 			return err
 		}
@@ -289,7 +314,7 @@ func cmdExec(ctx context.Context, args []string, stderr io.Writer) (int, error) 
 	}
 
 	if *target != "" {
-		err = deploy.NewDeployer(nil).RemoteExec(ctx, cfg, *hostFilter, *releaseID, cmdArgs)
+		err = remote.NewDeployer(nil).RemoteExec(ctx, cfg, *hostFilter, *releaseID, cmdArgs)
 	} else {
 		err = daemon.Exec(ctx, cfg, *releaseID, cmdArgs)
 	}
@@ -334,7 +359,27 @@ func cmdRunTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return nil
 	}
 
-	return deploy.NewDeployer(nil).RunTask(ctx, cfg, rest[0], *target != "", *hostFilter)
+	taskName := rest[0]
+	task, ok := cfg.Tasks[taskName]
+	if !ok {
+		return fmt.Errorf("未知任务 %q", taskName)
+	}
+	switch {
+	case task.Local != "":
+		return project.RunLocalCommand(ctx, cfg.ConfigDir, nil, task.Local)
+	case task.Shell != "":
+		if *target == "" {
+			return errors.New("shell 类型任务需要通过 -t <target> 指定远程部署目标")
+		}
+		return remote.NewDeployer(nil).RunRemoteShell(ctx, cfg, *hostFilter, task.Shell)
+	case len(task.App) > 0:
+		if *target != "" {
+			return remote.NewDeployer(nil).RemoteExec(ctx, cfg, *hostFilter, "", task.App)
+		}
+		return daemon.Exec(ctx, cfg, "", task.App)
+	default:
+		return fmt.Errorf("任务 %q 未配置执行内容", taskName)
+	}
 }
 
 func cmdLogs(ctx context.Context, args []string, stderr io.Writer) error {
@@ -355,7 +400,7 @@ func cmdLogs(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return deploy.NewDeployer(nil).RemoteLogs(ctx, cfg, *hostFilter, *follow, *lines)
+	return remote.NewDeployer(nil).RemoteLogs(ctx, cfg, *hostFilter, *follow, *lines)
 }
 
 func cmdRender(args []string, stdout, stderr io.Writer) error {
@@ -363,7 +408,7 @@ func cmdRender(args []string, stdout, stderr io.Writer) error {
 	cfgPath := fs.String("c", "laravel-deploy.yaml", "配置文件路径")
 	target := fs.String("t", "", "远程部署目标名称")
 	hostFilter := fs.String("host", "", "多机目标时指定单个节点名称")
-	wantSystemd := fs.Bool("systemd", false, "输出 systemd unit 配置")
+	_ = fs.Bool("systemd", true, "输出 systemd unit 配置")
 	user := fs.String("user", "", "覆盖 systemd 运行用户")
 	deployBin := fs.String("deploy-bin", "", "覆盖 laravel-deploy 可执行文件路径")
 	configPathOpt := fs.String("config-path", "", "覆盖 unit 中使用的 laravel-deploy.yaml 路径")
@@ -374,9 +419,6 @@ func cmdRender(args []string, stdout, stderr io.Writer) error {
 	cfg, err := config.LoadWithTarget(*cfgPath, *target)
 	if err != nil {
 		return err
-	}
-	if !*wantSystemd {
-		*wantSystemd = true
 	}
 
 	renderCfg := cfg
@@ -402,7 +444,7 @@ func cmdRender(args []string, stdout, stderr io.Writer) error {
 	if cp == "" && renderCfg.Target.RemoteDir != "" {
 		cp = strings.TrimRight(renderCfg.Target.RemoteDir, "/") + "/laravel-deploy.yaml"
 	}
-	fmt.Fprint(stdout, platform.RenderSystemdUnit(renderCfg, platform.SystemdOptions{
+	fmt.Fprint(stdout, remote.RenderSystemdUnit(renderCfg, remote.SystemdOptions{
 		DeployBin:  db,
 		ConfigPath: cp,
 		User:       u,
@@ -430,7 +472,7 @@ func cmdInstall(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 	}
-	unitPath, err := platform.InstallSystemdUnit(cfg, platform.SystemdOptions{
+	unitPath, err := remote.InstallLocalSystemdUnit(cfg, remote.SystemdOptions{
 		DeployBin:  db,
 		ConfigPath: *cfgPath,
 		User:       *user,
@@ -460,7 +502,7 @@ func cmdInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	if err != nil {
 		return err
 	}
-	if err := deploy.NewDeployer(nil).Init(ctx, cfg, deploy.InitOptions{
+	if err := remote.NewDeployer(nil).Init(ctx, cfg, remote.InitOptions{
 		HostFilter:    *hostFilter,
 		DeployBinPath: *deployBin,
 		UpgradeDeploy: *upgradeDeploy,
@@ -491,7 +533,7 @@ func cmdDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err != nil {
 		return err
 	}
-	meta, err := deploy.NewDeployer(nil).Deploy(ctx, cfg, deploy.DeployOptions{
+	meta, err := remote.NewDeployer(nil).Deploy(ctx, cfg, remote.DeployOptions{
 		HostFilter:  *hostFilter,
 		PackagePath: *pkgPath,
 		GitRef:      *gitRef,
@@ -511,7 +553,7 @@ func printStatusTable(w io.Writer, st daemon.StatusResponse) {
 	if st.UpdatedAt != "" {
 		fmt.Fprintf(w, "更新时间: %s\n", st.UpdatedAt)
 	}
-	fmt.Fprintf(w, "排空中实例: %d\n\n", st.DrainingCount)
+	fmt.Fprintf(w, "退场中实例: %d\n\n", st.DrainingCount)
 
 	svcNames := make([]string, 0, len(st.Services))
 	for name := range st.Services {
@@ -521,16 +563,15 @@ func printStatusTable(w io.Writer, st daemon.StatusResponse) {
 
 	for _, name := range svcNames {
 		svc := st.Services[name]
-		if svc.Cron != nil {
-			c := svc.Cron
-			fmt.Fprintf(w, "周期任务 %s (mode=cron, interval=%s):\n", name, c.Interval)
-			fmt.Fprintf(w, "  - running=%d runs=%d fails=%d last_ms=%d next=%s",
-				c.Running, c.RunCount, c.FailCount, c.LastDurationMs, c.NextRunAt)
-			if c.LastRunAt != "" {
-				fmt.Fprintf(w, " last=%s", c.LastRunAt)
+		if svc.Schedule != nil {
+			s := svc.Schedule
+			fmt.Fprintf(w, "整分任务 %s (mode=schedule):\n", name)
+			fmt.Fprintf(w, "  - running=%d next=%s", s.Running, s.NextRunAt)
+			if s.LastRunAt != "" {
+				fmt.Fprintf(w, " last=%s", s.LastRunAt)
 			}
-			if c.LastError != "" {
-				fmt.Fprintf(w, " err=%q", c.LastError)
+			if s.LastError != "" {
+				fmt.Fprintf(w, " err=%q", s.LastError)
 			}
 			fmt.Fprintln(w)
 			continue
@@ -543,7 +584,7 @@ func printStatusTable(w io.Writer, st daemon.StatusResponse) {
 		}
 		for _, inst := range svc.Instances {
 			rssMB := float64(inst.RSSBytes) / (1024 * 1024)
-			fmt.Fprintf(w, "  - %-14s state=%-8s pid=%-7d port=%-5d admin=%-5d inflight=%-4d rss=%.1fMiB release=%s\n",
+			fmt.Fprintf(w, "  - %-14s state=%-9s pid=%-7d port=%-5d admin=%-5d inflight=%-4d rss=%.1fMiB release=%s\n",
 				inst.ID, inst.State, inst.PID, inst.Port, inst.AdminPort, inst.InFlight, rssMB, inst.ReleaseID)
 		}
 	}
@@ -573,13 +614,13 @@ func printUsage(w io.Writer) {
   pack       [-c laravel-deploy.yaml] [-o out.pkg] [--skip-build] [--git-hash HASH]
              构建并打包应用二进制与静态资源为单文件 .pkg
   serve      [-c laravel-deploy.yaml]
-             启动前台守护进程（内置 HTTP 反代、Cron 整分调度、崩溃自愈与内存/CPU 限制）
+             启动前台守护进程（内置 HTTP 反代、整分调度、崩溃自愈与内存/CPU 限制）
   reload     [-c laravel-deploy.yaml] [-t target] [--host name] [--package path] [--ref ref]
-             加载新应用包或 Git 引用并零停机热切换全部托管服务
+             加载新应用包或 Git 引用并按 rollout 编排零停机热切换
   rollback   [-c laravel-deploy.yaml] [-t target] [--host name] [--release id]
              零停机回滚至指定或上一历史版本
   status     [-c laravel-deploy.yaml] [-t target] [--host name] [--json]
-             查看守护进程、服务实例、周期任务与活跃连接状态
+             查看守护进程、服务实例、调度任务与活跃连接状态
   exec       [-c laravel-deploy.yaml] [-t target] [--host name] [--release id] -- <args...>
              在当前或指定版本目录与环境变量下运行子命令
   run        [task] [-c laravel-deploy.yaml] [-t target] [--host name]
@@ -589,7 +630,9 @@ func printUsage(w io.Writer) {
   init       -t <target> [-c laravel-deploy.yaml] [--host name] [--deploy-bin path]
              初始化单机或多机节点目录、安装守护进程并启用 systemd 服务
   deploy     -t <target> [-c laravel-deploy.yaml] [--host name] [--package path] [--ref ref] [--skip-build]
-             零停机滚动发布至单机或多机节点（package 源本地构建一次，git 源远程隔离目录构建）
+             严格按 hosts 顺序零停机滚动发布（package 源本地构建一次，git 源远程隔离构建）
+  restart    -t <target> [-c laravel-deploy.yaml] [--host name]
+             重启远程主机上的 systemd 托管服务
   logs       -t <target> [-c laravel-deploy.yaml] [--host name] [-f] [-n 100]
              通过 journalctl 查看远程 systemd 日志
   render     [-c laravel-deploy.yaml] [-t target] [--host name] [--systemd]

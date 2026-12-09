@@ -10,18 +10,20 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/runforyou-ai/laravel-deploy/internal/process"
 )
 
 // StatusResponse 是 GET /v1/status 返回的守护进程完整状态。
 type StatusResponse struct {
-	App              string                   `json:"app"`
-	PID              int                      `json:"pid"`
-	CurrentReleaseID string                   `json:"current_release_id"`
-	CurrentPackage   string                   `json:"current_package,omitempty"`
-	DrainingCount    int                      `json:"draining_count"`
-	UpdatedAt        string                   `json:"updated_at,omitempty"`
-	Services         map[string]ServiceStatus `json:"services"`
-	History          []ReleaseRecord          `json:"history,omitempty"`
+	App              string                           `json:"app"`
+	PID              int                              `json:"pid"`
+	CurrentReleaseID string                           `json:"current_release_id"`
+	CurrentPackage   string                           `json:"current_package,omitempty"`
+	DrainingCount    int                              `json:"draining_count"`
+	UpdatedAt        string                           `json:"updated_at,omitempty"`
+	Services         map[string]process.ServiceStatus `json:"services"`
+	History          []ReleaseRecord                  `json:"history,omitempty"`
 }
 
 // ReloadRequest 是 POST /v1/reload 的请求体。
@@ -183,24 +185,24 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, out 
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("daemon client %s %s: %w", method, path, err)
+		return err
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(resp.Body)
+	respBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode >= 400 {
-		var errBody apiErrorResponse
-		if json.Unmarshal(raw, &errBody) == nil && errBody.Error != "" {
-			return fmt.Errorf("%s", errBody.Error)
+	if resp.StatusCode >= 300 {
+		var apiErr apiErrorResponse
+		if json.Unmarshal(respBytes, &apiErr) == nil && apiErr.Error != "" {
+			return fmt.Errorf("%s %s (%d): %s", method, path, resp.StatusCode, apiErr.Error)
 		}
-		return fmt.Errorf("daemon returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return fmt.Errorf("%s %s returned status %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(respBytes)))
 	}
 	if out != nil {
-		if err := json.Unmarshal(raw, out); err != nil {
-			return fmt.Errorf("decode response: %w", err)
+		if err := json.Unmarshal(respBytes, out); err != nil {
+			return err
 		}
 	}
 	return nil

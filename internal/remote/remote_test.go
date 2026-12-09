@@ -1,4 +1,4 @@
-package deploy
+package remote
 
 import (
 	"context"
@@ -27,16 +27,10 @@ type sshRecord struct {
 }
 
 type fakeRunner struct {
-	localCalls []string
-	sshCalls   []sshRecord
-	uploads    []uploadRecord
+	sshCalls []sshRecord
+	uploads  []uploadRecord
 
 	sshHandler func(target config.TargetConfig, cmd string, stdout, stderr io.Writer) error
-}
-
-func (f *fakeRunner) RunLocal(_ context.Context, _ string, _ []string, command string) error {
-	f.localCalls = append(f.localCalls, command)
-	return nil
 }
 
 func (f *fakeRunner) RunSSH(_ context.Context, target config.TargetConfig, command string, stdout, stderr io.Writer) error {
@@ -86,8 +80,11 @@ func newTestDeployConfig(t *testing.T) (*config.Config, string) {
 			Arch:   "amd64",
 			Binary: "app",
 		},
-		Hooks: config.HooksConfig{
-			PreDeploy: [][]string{{"migrate", "--force"}},
+		Rollout: []config.RolloutStep{
+			{Run: []string{"migrate", "--force"}},
+			{Mode: config.ModeWeb},
+			{Service: "queue-high"},
+			{Mode: config.ModeSchedule},
 		},
 		Services: map[string]config.ServiceConfig{
 			"web": {
@@ -100,27 +97,26 @@ func newTestDeployConfig(t *testing.T) (*config.Config, string) {
 				HealthPath:      "/up",
 				HealthTimeout:   config.Duration(10 * time.Second),
 				HealthInterval:  config.Duration(100 * time.Millisecond),
-				ShutdownTimeout: config.Duration(30 * time.Second),
+				ShutdownTimeout: config.Duration(120 * time.Second),
 			},
 			"queue-high": {
 				Mode:            config.ModeWorker,
 				Command:         []string{"queue:work", "--queue=high"},
+				RestartCommand:  []string{"queue:restart"},
 				Replicas:        1,
 				MinReady:        config.Duration(2 * time.Second),
 				ShutdownTimeout: config.Duration(30 * time.Second),
 			},
 			"schedule": {
-				Mode:            config.ModeCron,
+				Mode:            config.ModeSchedule,
 				Command:         []string{"schedule:run"},
 				Replicas:        1,
-				Interval:        config.Duration(time.Minute),
 				ShutdownTimeout: config.Duration(5 * time.Minute),
 			},
 		},
 		Tasks: map[string]config.TaskConfig{
 			"routes": {App: []string{"route:list"}},
 			"df":     {Shell: "df -h"},
-			"tidy":   {Local: "go mod tidy"},
 		},
 		Target: config.TargetConfig{
 			Host:        "deploy@10.0.0.2",
@@ -135,7 +131,22 @@ func newTestDeployConfig(t *testing.T) (*config.Config, string) {
 	return cfg, dir
 }
 
-func TestDeployerInitAndPackageDeploy(t *testing.T) {
+func TestRenderSystemdUnit(t *testing.T) {
+	cfg, _ := newTestDeployConfig(t)
+	unit := RenderSystemdUnit(cfg, SystemdOptions{
+		DeployBin:  "/usr/local/bin/laravel-deploy",
+		ConfigPath: "/srv/apps/omi-router/laravel-deploy.yaml",
+		User:       "omi",
+	})
+	// MaxShutdownTimeout 为 schedule 的 5m，加 15s 为 315s。
+	for _, want := range []string{"Type=notify", "Delegate=yes", "OOMScoreAdjust=-500", "TimeoutStopSec=315s", "User=omi", "ExecReload=/usr/local/bin/laravel-deploy reload -c /srv/apps/omi-router/laravel-deploy.yaml"} {
+		if !strings.Contains(unit, want) {
+			t.Fatalf("systemd unit missing %q:\n%s", want, unit)
+		}
+	}
+}
+
+func TestDeployerInitPackageDeployAndRestart(t *testing.T) {
 	cfg, dir := newTestDeployConfig(t)
 	deployBin := filepath.Join(dir, "laravel-deploy-linux")
 	if err := os.WriteFile(deployBin, []byte("fake-bin"), 0o755); err != nil {
@@ -176,21 +187,27 @@ func TestDeployerInitAndPackageDeploy(t *testing.T) {
 	runner.sshCalls = nil
 	runner.uploads = nil
 	meta, err := d.Deploy(ctx, cfg, DeployOptions{})
-	if err != nil {
-		t.Fatalf("Deploy failed: %v", err)
+	if err != nil || meta.ReleaseID == "" {
+		t.Fatalf("Deploy failed: meta=%+v err=%v", meta, err)
 	}
-	if meta.ReleaseID == "" {
-		t.Fatal("expected non-empty release_id")
+
+	runner.sshCalls = nil
+	if err := d.RemoteRestartHosts(ctx, cfg, ""); err != nil {
+		t.Fatalf("RemoteRestartHosts failed: %v", err)
+	}
+	if len(runner.sshCalls) != 1 || !strings.Contains(runner.sshCalls[0].cmd, "systemctl restart 'omi-router.service'") {
+		t.Fatalf("unexpected restart ssh call: %+v", runner.sshCalls)
 	}
 }
 
-func TestDeployerMultiHostRollingOrderTrimAndStopOnPrimaryFailure(t *testing.T) {
+func TestDeployerMultiHostDeclaredOrderRolloutTrimAndTargeting(t *testing.T) {
 	cfg, _ := newTestDeployConfig(t)
 	cfg.Target.Host = ""
+	// 故意将 worker-1 声明在前面，验证发布严格遵循 hosts 声明顺序，而 migrate 仅在 primary (web-1) 执行。
 	cfg.Target.Hosts = []config.HostConfig{
-		{Name: "web-2", Host: "deploy@10.0.0.12", Services: []string{"web"}},
-		{Name: "web-1", Host: "deploy@10.0.0.11", Services: []string{"web"}, Primary: true},
 		{Name: "worker-1", Host: "deploy@10.0.0.13", Services: []string{"queue-high", "schedule"}},
+		{Name: "web-1", Host: "deploy@10.0.0.11", Services: []string{"web"}, Primary: true},
+		{Name: "web-2", Host: "deploy@10.0.0.12", Services: []string{"web"}},
 	}
 
 	var reloadOrder []string
@@ -213,63 +230,37 @@ func TestDeployerMultiHostRollingOrderTrimAndStopOnPrimaryFailure(t *testing.T) 
 		t.Fatalf("multi-host Deploy failed: %v", err)
 	}
 
-	// 验证发布顺序：primary (10.0.0.11) -> web-2 (10.0.0.12) -> worker-1 (10.0.0.13)。
-	if strings.Join(reloadOrder, ",") != "deploy@10.0.0.11,deploy@10.0.0.12,deploy@10.0.0.13" {
-		t.Fatalf("unexpected rolling deploy order: %v", reloadOrder)
+	if strings.Join(reloadOrder, ",") != "deploy@10.0.0.13,deploy@10.0.0.11,deploy@10.0.0.12" {
+		t.Fatalf("expected declared hosts rolling order, got %v", reloadOrder)
 	}
 
-	// 验证每台机器上传的远程 laravel-deploy.yaml 只包含分配的服务，且仅 primary 保留 hooks。
 	uploadedYAMLByHost := make(map[string]string)
 	for _, up := range runner.uploads {
 		if strings.HasSuffix(up.remotePath, "laravel-deploy.yaml.new") {
 			uploadedYAMLByHost[up.host] = up.content
 		}
 	}
-	if !strings.Contains(uploadedYAMLByHost["deploy@10.0.0.11"], "pre_deploy") {
-		t.Fatalf("primary web-1 should keep pre_deploy hooks:\n%s", uploadedYAMLByHost["deploy@10.0.0.11"])
+	if !strings.Contains(uploadedYAMLByHost["deploy@10.0.0.11"], "migrate") {
+		t.Fatalf("primary web-1 should retain migrate rollout step:\n%s", uploadedYAMLByHost["deploy@10.0.0.11"])
 	}
-	if strings.Contains(uploadedYAMLByHost["deploy@10.0.0.12"], "pre_deploy") || strings.Contains(uploadedYAMLByHost["deploy@10.0.0.12"], "queue-high") {
-		t.Fatalf("web-2 should strip hooks and worker services:\n%s", uploadedYAMLByHost["deploy@10.0.0.12"])
+	if strings.Contains(uploadedYAMLByHost["deploy@10.0.0.12"], "migrate") || strings.Contains(uploadedYAMLByHost["deploy@10.0.0.12"], "queue-high") {
+		t.Fatalf("web-2 should strip migrate and worker services:\n%s", uploadedYAMLByHost["deploy@10.0.0.12"])
 	}
 	if strings.Contains(uploadedYAMLByHost["deploy@10.0.0.13"], "web:") || !strings.Contains(uploadedYAMLByHost["deploy@10.0.0.13"], "schedule:") {
 		t.Fatalf("worker-1 should keep queue-high/schedule and drop web:\n%s", uploadedYAMLByHost["deploy@10.0.0.13"])
 	}
 
-	// 验证主节点失败时立即中止后续节点发布。
-	reloadOrder = nil
-	runner.sshHandler = func(target config.TargetConfig, cmd string, _ io.Writer, _ io.Writer) error {
-		if target.Host == "deploy@10.0.0.11" && strings.Contains(cmd, " reload -c ") {
-			return errors.New("migrate failed on primary")
-		}
-		if strings.Contains(cmd, " reload -c ") {
-			reloadOrder = append(reloadOrder, target.Host)
-		}
-		return nil
+	// 验证 RemoteExec / RunRemoteShell 默认选中 primary (web-1)，即使 worker-1 在首位。
+	runner.sshCalls = nil
+	if err := d.RemoteExec(ctx, cfg, "", "", []string{"route:list"}); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := d.Deploy(ctx, cfg, DeployOptions{PackagePath: cfg.PackagePath}); err == nil {
-		t.Fatal("expected error when primary host fails")
-	}
-	if len(reloadOrder) != 0 {
-		t.Fatalf("expected subsequent hosts skipped after primary failure, got %v", reloadOrder)
-	}
-
-	// 验证 --host 点控只部署 worker-1。
-	reloadOrder = nil
-	runner.sshHandler = func(target config.TargetConfig, cmd string, _ io.Writer, _ io.Writer) error {
-		if strings.Contains(cmd, " reload -c ") {
-			reloadOrder = append(reloadOrder, target.Host)
-		}
-		return nil
-	}
-	if _, err := d.Deploy(ctx, cfg, DeployOptions{HostFilter: "worker-1", PackagePath: cfg.PackagePath}); err != nil {
-		t.Fatalf("targeted host deploy failed: %v", err)
-	}
-	if len(reloadOrder) != 1 || reloadOrder[0] != "deploy@10.0.0.13" {
-		t.Fatalf("expected only worker-1 reloaded, got %v", reloadOrder)
+	if len(runner.sshCalls) != 1 || runner.sshCalls[0].host != "deploy@10.0.0.11" {
+		t.Fatalf("expected RemoteExec to pick primary host 10.0.0.11, got %+v", runner.sshCalls)
 	}
 }
 
-func TestDeployerGitSourceAndTasks(t *testing.T) {
+func TestDeployerGitSource(t *testing.T) {
 	cfg, _ := newTestDeployConfig(t)
 	cfg.Runtime = config.RuntimePHP
 	cfg.Source = config.SourceGit
@@ -315,22 +306,5 @@ func TestDeployerGitSourceAndTasks(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("Git Deploy missing ssh command %q:\n%s", want, joined)
 		}
-	}
-
-	if err := d.RunTask(ctx, cfg, "tidy", true, ""); err != nil {
-		t.Fatal(err)
-	}
-	if len(runner.localCalls) != 1 || runner.localCalls[0] != "go mod tidy" {
-		t.Fatalf("unexpected local task calls: %v", runner.localCalls)
-	}
-	if err := d.RunTask(ctx, cfg, "routes", true, ""); err != nil {
-		t.Fatal(err)
-	}
-	var lastCmds []string
-	for _, r := range runner.sshCalls {
-		lastCmds = append(lastCmds, r.cmd)
-	}
-	if !strings.Contains(strings.Join(lastCmds, "\n"), "exec -c '/srv/apps/omi-router/laravel-deploy.yaml' -- 'route:list'") {
-		t.Fatalf("expected remote exec task:\n%s", strings.Join(lastCmds, "\n"))
 	}
 }

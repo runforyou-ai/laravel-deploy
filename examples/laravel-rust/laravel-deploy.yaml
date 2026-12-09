@@ -16,6 +16,11 @@ build:
     cp target/x86_64-unknown-linux-musl/release/rust-service "$LARAVEL_DEPLOY_OUT/server"
     cp -R public "$LARAVEL_DEPLOY_OUT/public"
 
+rollout:
+  - mode: web
+  - mode: worker
+  - mode: schedule
+
 services:
   web:
     mode: web
@@ -49,7 +54,7 @@ services:
     nice: 10
 
   schedule:
-    mode: cron
+    mode: schedule
     command: ["schedule:run"]
     shutdown_timeout: 5m
     nice: 10

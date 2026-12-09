@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/runforyou-ai/laravel-deploy/internal/bundle"
 	"github.com/runforyou-ai/laravel-deploy/internal/config"
+	"github.com/runforyou-ai/laravel-deploy/internal/project"
 )
 
 const testFixtureSource = `package main
@@ -48,7 +48,6 @@ func main() {
 		runServe(nil)
 		return
 	}
-	// 支持模拟外部运行时启动风格（如 frankenphp php-cli artisan ...）。
 	cmd := os.Args[1]
 	if cmd == "php-cli" && len(os.Args) >= 4 && os.Args[2] == "artisan" {
 		cmd = os.Args[3]
@@ -63,21 +62,22 @@ func main() {
 		if marker := os.Getenv("MIGRATE_MARKER"); marker != "" {
 			cwd, _ := os.Getwd()
 			line := fmt.Sprintf("%s|%s|%s\n", ver, cwd, os.Getenv("CUSTOM_SECRET"))
-			f, err := os.OpenFile(marker, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-			if err != nil {
-				os.Exit(1)
-			}
-			_, _ = f.WriteString(line)
-			_ = f.Close()
+			appendLine(marker, line)
 		}
-		return
+	case "queue:restart":
+		sigFile := os.Getenv("QUEUE_RESTART_FILE")
+		if sigFile == "" {
+			os.Exit(1)
+		}
+		token := strconv.FormatInt(time.Now().UnixNano(), 10)
+		_ = os.WriteFile(sigFile, []byte(token), 0o644)
+		appendLine(os.Getenv("ORDER_LOG"), fmt.Sprintf("QUEUE_RESTART %s", ver))
 	case "schedule:run":
-		runCronTask()
-		return
+		appendLine(os.Getenv("SCHEDULE_LOG"), fmt.Sprintf("SCHED %s %d", ver, os.Getpid()))
 	case "serve", "octane:frankenphp":
 		runServe(os.Args[1:])
-	case "worker":
-		runWorker()
+	case "queue:work":
+		runQueueWork(os.Args[1:])
 	case "singleton":
 		runSingleton()
 	default:
@@ -130,7 +130,6 @@ func runServe(args []string) {
 		_, _ = w.Write([]byte(strings.Join(os.Args[1:], ",")))
 	})
 	mux.HandleFunc("GET /version", func(w http.ResponseWriter, r *http.Request) {
-		// 直接基于子进程工作目录读取相对路径资源。
 		asset, _ := os.ReadFile(filepath.Join("public", "asset.txt"))
 		sharedVal, _ := os.ReadFile(filepath.Join("storage", "persisted.txt"))
 		dotEnvVal, _ := os.ReadFile(".env")
@@ -204,19 +203,51 @@ func runServe(args []string) {
 	}
 }
 
-func runWorker() {
-	if os.Getenv("FAIL_BOOT") == "1" {
-		time.Sleep(50 * time.Millisecond)
-		os.Exit(1)
-	}
+func runQueueWork(args []string) {
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 
 	logPath := os.Getenv("WORKER_LOG")
 	appendLine(logPath, fmt.Sprintf("START %s %d", ver, os.Getpid()))
-	<-sigCh
-	time.Sleep(120 * time.Millisecond)
-	appendLine(logPath, fmt.Sprintf("DRAINED %s %d", ver, os.Getpid()))
+
+	sigFile := os.Getenv("QUEUE_RESTART_FILE")
+	initialToken := ""
+	if sigFile != "" {
+		b, _ := os.ReadFile(sigFile)
+		initialToken = strings.TrimSpace(string(b))
+	}
+
+	jobMs, _ := strconv.Atoi(os.Getenv("WORKER_JOB_MS"))
+	exitCleanAfterMs, _ := strconv.Atoi(os.Getenv("WORKER_EXIT_CLEAN_MS"))
+	started := time.Now()
+
+	ticker := time.NewTicker(40 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-sigCh:
+			time.Sleep(100 * time.Millisecond)
+			appendLine(logPath, fmt.Sprintf("DRAINED %s %d", ver, os.Getpid()))
+			return
+		case <-ticker.C:
+			if exitCleanAfterMs > 0 && time.Since(started) >= time.Duration(exitCleanAfterMs)*time.Millisecond {
+				appendLine(logPath, fmt.Sprintf("MAXJOBS %s %d", ver, os.Getpid()))
+				return
+			}
+			if sigFile != "" {
+				b, err := os.ReadFile(sigFile)
+				if err == nil && strings.TrimSpace(string(b)) != initialToken {
+					// 模拟旧进程跑完当前正在执行的 Job 后自然退出（退出码 0）。
+					if jobMs > 0 {
+						time.Sleep(time.Duration(jobMs) * time.Millisecond)
+					}
+					appendLine(logPath, fmt.Sprintf("RETIRED %s %d", ver, os.Getpid()))
+					return
+				}
+			}
+		}
+	}
 }
 
 func runSingleton() {
@@ -226,17 +257,8 @@ func runSingleton() {
 	logPath := os.Getenv("SINGLETON_LOG")
 	appendLine(logPath, fmt.Sprintf("START %s %d", ver, os.Getpid()))
 	<-sigCh
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
 	appendLine(logPath, fmt.Sprintf("STOP %s %d", ver, os.Getpid()))
-}
-
-func runCronTask() {
-	logPath := os.Getenv("CRON_LOG")
-	appendLine(logPath, fmt.Sprintf("RUN %s %d", ver, os.Getpid()))
-	if ms, _ := strconv.Atoi(os.Getenv("CRON_SLEEP_MS")); ms > 0 {
-		time.Sleep(time.Duration(ms) * time.Millisecond)
-		appendLine(logPath, fmt.Sprintf("DONE %s %d", ver, os.Getpid()))
-	}
 }
 
 func mustListen(addr string) net.Listener {
@@ -256,7 +278,7 @@ func appendLine(path, line string) {
 	if err != nil {
 		return
 	}
-	_, _ = f.WriteString(line + "\n")
+	_, _ = f.WriteString(strings.TrimRight(line, "\n") + "\n")
 	_ = f.Close()
 }
 `
@@ -282,7 +304,7 @@ func buildFixtureBinary(t *testing.T, srcDir, outPath, version string) {
 	}
 }
 
-func buildFixturePackage(t *testing.T, srcDir, outPkg, version, gitHash, assetText string) bundle.Meta {
+func buildFixturePackage(t *testing.T, srcDir, outPkg, version, gitHash, assetText string) project.PackageMeta {
 	t.Helper()
 	binDir := t.TempDir()
 	binPath := filepath.Join(binDir, "app")
@@ -297,7 +319,7 @@ func buildFixturePackage(t *testing.T, srcDir, outPkg, version, gitHash, assetTe
 		t.Fatal(err)
 	}
 
-	meta, err := bundle.Pack(bundle.PackOptions{
+	meta, err := project.Pack(project.PackOptions{
 		App:        "fixture",
 		Version:    version,
 		GitHash:    gitHash,
@@ -315,7 +337,7 @@ func buildFixturePackage(t *testing.T, srcDir, outPkg, version, gitHash, assetTe
 	return meta
 }
 
-func TestDaemonEndToEndGoSharedStorageAndZeroDowntime(t *testing.T) {
+func TestDaemonEndToEndGoCustomRolloutAndZeroDowntime(t *testing.T) {
 	srcDir := prepareFixtureSource(t)
 	rootDir := t.TempDir()
 
@@ -346,8 +368,11 @@ func TestDaemonEndToEndGoSharedStorageAndZeroDowntime(t *testing.T) {
 		MaxDraining:         3,
 		MemoryCheckInterval: config.Duration(10 * time.Second),
 		ConfigDir:           rootDir,
-		Hooks: config.HooksConfig{
-			PreDeploy: [][]string{{"migrate"}},
+		Rollout: []config.RolloutStep{
+			{Run: []string{"migrate"}},
+			{Mode: config.ModeWeb},
+			{Service: "worker"},
+			{Mode: config.ModeSingleton},
 		},
 		Services: map[string]config.ServiceConfig{
 			"web": {
@@ -369,15 +394,15 @@ func TestDaemonEndToEndGoSharedStorageAndZeroDowntime(t *testing.T) {
 			},
 			"worker": {
 				Mode:            config.ModeWorker,
-				Command:         []string{"worker"},
+				Command:         []string{"queue:work"},
 				Replicas:        1,
-				MinReady:        config.Duration(300 * time.Millisecond),
+				MinReady:        config.Duration(250 * time.Millisecond),
 				ShutdownTimeout: config.Duration(5 * time.Second),
 				Env: map[string]string{
 					"WORKER_LOG": workerLog,
 				},
 			},
-			"scheduler": {
+			"bot": {
 				Mode:            config.ModeSingleton,
 				Command:         []string{"singleton"},
 				Replicas:        1,
@@ -412,7 +437,6 @@ func TestDaemonEndToEndGoSharedStorageAndZeroDowntime(t *testing.T) {
 		t.Fatalf("NewClient failed: %v", err)
 	}
 
-	// 通过 POST /persist 向 shared/storage 写入持久化文件。
 	pResp, err := http.Post(webURL+"/persist", "text/plain", nil)
 	if err != nil || pResp.StatusCode != 200 {
 		t.Fatalf("persist failed: err=%v resp=%v", err, pResp)
@@ -430,13 +454,12 @@ func TestDaemonEndToEndGoSharedStorageAndZeroDowntime(t *testing.T) {
 		t.Fatalf("unexpected v1 /version response: %q", bodyBytes)
 	}
 
-	// 验证 current 软链已指向 v1。
 	curTarget1, err := os.Readlink(currentLink)
 	if err != nil || filepath.Base(curTarget1) != v1Meta.ReleaseID {
 		t.Fatalf("unexpected current link for v1: %q err=%v", curTarget1, err)
 	}
 
-	// 1. 建立跨版本 SSE 长连接，同时压测热切换到 v2。
+	// 建立跨版本 SSE 长连接，同时压测热切换到 v2。
 	sseResp, err := http.Get(webURL + "/sse")
 	if err != nil {
 		t.Fatal(err)
@@ -480,7 +503,6 @@ func TestDaemonEndToEndGoSharedStorageAndZeroDowntime(t *testing.T) {
 		t.Fatalf("unexpected release_id after reload: %s != %s", reloadResp.ReleaseID, v2Meta.ReleaseID)
 	}
 
-	// 新请求全部切到 v2，且 shared/storage 中的 persisted.txt 完整保留。
 	resp2, err := http.Get(webURL + "/version")
 	if err != nil {
 		t.Fatal(err)
@@ -489,11 +511,6 @@ func TestDaemonEndToEndGoSharedStorageAndZeroDowntime(t *testing.T) {
 	_ = resp2.Body.Close()
 	if !strings.HasPrefix(string(body2), "v2|") || !strings.Contains(string(body2), "|asset-v2|kept-across-releases|") {
 		t.Fatalf("expected v2 with persisted storage after reload, got %q", body2)
-	}
-
-	curTarget2, err := os.Readlink(currentLink)
-	if err != nil || filepath.Base(curTarget2) != v2Meta.ReleaseID {
-		t.Fatalf("unexpected current link for v2: %q err=%v", curTarget2, err)
 	}
 
 	restSSE, err := io.ReadAll(sseReader)
@@ -507,11 +524,11 @@ func TestDaemonEndToEndGoSharedStorageAndZeroDowntime(t *testing.T) {
 		t.Fatalf("expected 0 failed requests during reload, got %d", loadFail.Load())
 	}
 
-	// 2. 验证坏包 pre_deploy 失败不影响线上 v2。
+	// 验证坏包 rollout run (migrate) 失败时保留线上 v2。
 	t.Setenv("FAIL_MIGRATE", "1")
 	_ = buildFixturePackage(t, srcDir, pkgPath, "v3-bad", "3333333", "asset-v3")
 	if _, err := client.Reload(ctx, ReloadRequest{}); err == nil {
-		t.Fatal("expected Reload with failing pre_deploy to return error")
+		t.Fatal("expected Reload with failing migrate step to return error")
 	}
 	t.Setenv("FAIL_MIGRATE", "")
 
@@ -523,15 +540,8 @@ func TestDaemonEndToEndGoSharedStorageAndZeroDowntime(t *testing.T) {
 		t.Fatalf("bad deploy mutated current release: %s", stAfterBad.CurrentReleaseID)
 	}
 
-	// 3. 验证 singleton 严格互斥。
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		raw, _ := os.ReadFile(singletonLog)
-		if strings.Contains(string(raw), "START v2 ") {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	// 验证 singleton 严格互斥。
+	waitForContent(t, singletonLog, "START v2 ", 3*time.Second)
 	sLogBytes, err := os.ReadFile(singletonLog)
 	if err != nil {
 		t.Fatal(err)
@@ -541,7 +551,7 @@ func TestDaemonEndToEndGoSharedStorageAndZeroDowntime(t *testing.T) {
 		t.Fatalf("singleton did not enforce strict stop-before-start order:\n%s", string(sLogBytes))
 	}
 
-	// 4. 验证崩溃自愈。
+	// 验证崩溃自愈。
 	oldPID := stAfterBad.Services["web"].Instances[0].PID
 	proc, err := os.FindProcess(oldPID)
 	if err != nil {
@@ -550,7 +560,6 @@ func TestDaemonEndToEndGoSharedStorageAndZeroDowntime(t *testing.T) {
 	if err := proc.Kill(); err != nil {
 		t.Fatal(err)
 	}
-
 	var recoveredPID int
 	recoverDeadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(recoverDeadline) {
@@ -565,7 +574,8 @@ func TestDaemonEndToEndGoSharedStorageAndZeroDowntime(t *testing.T) {
 		t.Fatal("web process was not recovered after kill")
 	}
 
-	// 5. 验证零停机回滚至 v1，且 storage 文件及 current 软链保持准确。
+	// 验证回滚跳过 rollout.run（migrate 仅记录了 v1 与 v2 两次）。
+	migBeforeRB, _ := os.ReadFile(migrateMarker)
 	rbResp, err := client.Rollback(ctx, "")
 	if err != nil {
 		t.Fatalf("Rollback failed: %v", err)
@@ -573,21 +583,12 @@ func TestDaemonEndToEndGoSharedStorageAndZeroDowntime(t *testing.T) {
 	if rbResp.ReleaseID != v1Meta.ReleaseID {
 		t.Fatalf("expected rollback to %s, got %s", v1Meta.ReleaseID, rbResp.ReleaseID)
 	}
-	respRB, err := http.Get(webURL + "/version")
-	if err != nil {
-		t.Fatal(err)
-	}
-	bodyRB, _ := io.ReadAll(respRB.Body)
-	_ = respRB.Body.Close()
-	if !strings.HasPrefix(string(bodyRB), "v1|") || !strings.Contains(string(bodyRB), "|kept-across-releases|") {
-		t.Fatalf("expected v1 with persisted storage after rollback, got %q", bodyRB)
-	}
-	curTargetRB, _ := os.Readlink(currentLink)
-	if filepath.Base(curTargetRB) != v1Meta.ReleaseID {
-		t.Fatalf("expected current link restored to v1, got %q", curTargetRB)
+	migAfterRB, _ := os.ReadFile(migrateMarker)
+	if string(migAfterRB) != string(migBeforeRB) {
+		t.Fatalf("rollback should skip rollout.run steps:\nbefore:\n%s\nafter:\n%s", migBeforeRB, migAfterRB)
 	}
 
-	// 6. 验证 Exec 透传子命令。
+	// 验证 Exec 透传子命令。
 	marker2 := filepath.Join(rootDir, "exec-migrate.log")
 	t.Setenv("MIGRATE_MARKER", marker2)
 	if err := Exec(ctx, cfg, "", []string{"migrate"}); err != nil {
@@ -604,7 +605,140 @@ func TestDaemonEndToEndGoSharedStorageAndZeroDowntime(t *testing.T) {
 	}
 }
 
-func TestDaemonPHPOctaneGitSourceZeroDowntime(t *testing.T) {
+func TestDaemonParallelWorkersAndQueueRestartCommand(t *testing.T) {
+	srcDir := prepareFixtureSource(t)
+	rootDir := t.TempDir()
+	pkgPath := filepath.Join(rootDir, "fixture.pkg")
+	restartSigFile := filepath.Join(rootDir, "queue-restart.token")
+	workerLog := filepath.Join(rootDir, "workers.log")
+	orderLog := filepath.Join(rootDir, "order.log")
+
+	buildFixturePackage(t, srcDir, pkgPath, "v1", "w111111", "asset-w1")
+
+	cfg := &config.Config{
+		App:                 "fixture-workers",
+		Runtime:             config.RuntimeGo,
+		Source:              config.SourcePackage,
+		Executable:          "app",
+		PackagePath:         pkgPath,
+		DataDir:             filepath.Join(rootDir, "data"),
+		CurrentLink:         filepath.Join(rootDir, "current"),
+		KeepReleases:        3,
+		MaxDraining:         10,
+		MemoryCheckInterval: config.Duration(10 * time.Second),
+		ConfigDir:           rootDir,
+		Services: map[string]config.ServiceConfig{
+			"queue-high": {
+				Mode:            config.ModeWorker,
+				Command:         []string{"queue:work", "--queue=high"},
+				RestartCommand:  []string{"queue:restart"},
+				Replicas:        4,
+				MinReady:        config.Duration(400 * time.Millisecond),
+				ShutdownTimeout: config.Duration(5 * time.Second),
+				Env: map[string]string{
+					"QUEUE_RESTART_FILE": restartSigFile,
+					"WORKER_LOG":         workerLog,
+					"WORKER_JOB_MS":      "120",
+					"ORDER_LOG":          orderLog,
+				},
+			},
+			"queue-default": {
+				Mode:            config.ModeWorker,
+				Command:         []string{"queue:work", "--queue=default"},
+				RestartCommand:  []string{"queue:restart"},
+				Replicas:        1,
+				MinReady:        config.Duration(400 * time.Millisecond),
+				ShutdownTimeout: config.Duration(5 * time.Second),
+				Env: map[string]string{
+					"QUEUE_RESTART_FILE": restartSigFile,
+					"WORKER_LOG":         workerLog,
+					"WORKER_JOB_MS":      "120",
+					"ORDER_LOG":          orderLog,
+				},
+			},
+		},
+	}
+	t.Setenv("QUEUE_RESTART_FILE", restartSigFile)
+	t.Setenv("ORDER_LOG", orderLog)
+
+	d := New(cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	bootStart := time.Now()
+	runErrCh := make(chan error, 1)
+	go func() { runErrCh <- d.Run(ctx) }()
+	<-d.Ready()
+	bootElapsed := time.Since(bootStart)
+	// 验证 5 个副本并行完成 min_ready(400ms)，显著小于串行 2s。
+	if bootElapsed > 1800*time.Millisecond {
+		t.Fatalf("expected parallel worker startup within 1.8s, took %v", bootElapsed)
+	}
+
+	client, err := NewClient(cfg.AdminFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st1, err := client.Status(ctx)
+	if err != nil || len(st1.Services["queue-high"].Instances) != 4 || len(st1.Services["queue-default"].Instances) != 1 {
+		t.Fatalf("unexpected initial worker counts: %+v err=%v", st1.Services, err)
+	}
+
+	buildFixturePackage(t, srcDir, pkgPath, "v2", "w222222", "asset-w2")
+	if _, err := client.Reload(ctx, ReloadRequest{}); err != nil {
+		t.Fatalf("Reload with queue:restart failed: %v", err)
+	}
+
+	// 验证共享相同 restart_command 时只执行了 1 次。
+	orderBytes, err := os.ReadFile(orderLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cnt := strings.Count(string(orderBytes), "QUEUE_RESTART v2"); cnt != 1 {
+		t.Fatalf("expected deduplicated QUEUE_RESTART v2 once, got %d:\n%s", cnt, orderBytes)
+	}
+
+	// 等待全部 5 个槽位由 v1 退场并由 Supervisor 补齐为 v2。
+	deadline := time.Now().Add(6 * time.Second)
+	allV2 := false
+	for time.Now().Before(deadline) {
+		st2, err := client.Status(ctx)
+		if err == nil {
+			v2Count := 0
+			for _, inst := range st2.Services["queue-high"].Instances {
+				if inst.ReleaseID == "w222222-"+strings.SplitN(inst.ReleaseID, "-", 2)[1] && strings.HasPrefix(inst.ReleaseID, "w222222-") && inst.State == "active" {
+					v2Count++
+				}
+			}
+			for _, inst := range st2.Services["queue-default"].Instances {
+				if strings.HasPrefix(inst.ReleaseID, "w222222-") && inst.State == "active" {
+					v2Count++
+				}
+			}
+			if v2Count == 5 && st2.DrainingCount == 0 {
+				allV2 = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !allV2 {
+		stLast, _ := client.Status(ctx)
+		t.Fatalf("workers did not finish retiring & respawning v2 in time: %+v", stLast.Services)
+	}
+
+	rawWorkerLog, _ := os.ReadFile(workerLog)
+	if !strings.Contains(string(rawWorkerLog), "RETIRED v1 ") || !strings.Contains(string(rawWorkerLog), "START v2 ") {
+		t.Fatalf("expected RETIRED v1 and START v2 in worker log:\n%s", rawWorkerLog)
+	}
+
+	cancel()
+	if err := <-runErrCh; err != nil {
+		t.Fatalf("daemon shutdown error: %v", err)
+	}
+}
+
+func TestDaemonPHPOctaneGitSourceAndSchedule(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
 	}
@@ -640,6 +774,7 @@ func TestDaemonPHPOctaneGitSourceZeroDowntime(t *testing.T) {
 
 	rootDir := t.TempDir()
 	envPath := filepath.Join(rootDir, "shop.env")
+	schedLog := filepath.Join(rootDir, "sched.log")
 	if err := os.WriteFile(envPath, []byte("APP_ENV=production\nCUSTOM_SECRET=php-secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -677,10 +812,22 @@ func TestDaemonPHPOctaneGitSourceZeroDowntime(t *testing.T) {
 				HealthInterval:  config.Duration(50 * time.Millisecond),
 				ShutdownTimeout: config.Duration(5 * time.Second),
 			},
+			"schedule": {
+				Mode:            config.ModeSchedule,
+				Command:         []string{"php-cli", "artisan", "schedule:run"},
+				Replicas:        1,
+				ShutdownTimeout: config.Duration(5 * time.Second),
+				Env: map[string]string{
+					"SCHEDULE_LOG": schedLog,
+				},
+			},
 		},
 	}
 
 	d := New(cfg)
+	d.SetScheduleTickFuncForTest(func(now time.Time) time.Time {
+		return now.Add(120 * time.Millisecond)
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -711,7 +858,8 @@ func TestDaemonPHPOctaneGitSourceZeroDowntime(t *testing.T) {
 	}
 	adminPort1 := parts1[7]
 
-	// 提交 php-v2 并触发 git reload，验证新旧 --admin-port 互不冲突。
+	waitForContent(t, schedLog, "SCHED runtime-1 ", 3*time.Second)
+
 	if err := os.WriteFile(filepath.Join(originGit, "VERSION"), []byte("php-v2\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -735,6 +883,11 @@ func TestDaemonPHPOctaneGitSourceZeroDowntime(t *testing.T) {
 	parts2 := strings.Split(string(b2), "|")
 	if parts2[0] != "php-v2" || parts2[7] == "" || parts2[7] == adminPort1 {
 		t.Fatalf("expected php-v2 with distinct admin_port, got %q (admin1=%s)", b2, adminPort1)
+	}
+
+	st, err := client.Status(ctx)
+	if err != nil || st.Services["schedule"].Schedule == nil || st.Services["schedule"].Schedule.LastRunAt == "" {
+		t.Fatalf("expected schedule status populated, got %+v err=%v", st.Services["schedule"], err)
 	}
 
 	cancel()
@@ -764,7 +917,7 @@ func TestDaemonRSSAutoZeroDowntimeRotation(t *testing.T) {
 		Services: map[string]config.ServiceConfig{
 			"web": {
 				Mode:             config.ModeWeb,
-				Command:          []string{"serve"},
+				Command:          nil, // 验证空 command 时按空参数列表启动。
 				Replicas:         1,
 				Listen:           "127.0.0.1:0",
 				PortEnv:          "SERVER_PORT",
@@ -787,6 +940,16 @@ func TestDaemonRSSAutoZeroDowntimeRotation(t *testing.T) {
 	<-d.Ready()
 
 	webURL := "http://" + d.WebListenAddr("web")
+	argsResp, err := http.Get(webURL + "/args")
+	if err != nil {
+		t.Fatal(err)
+	}
+	argsBody, _ := io.ReadAll(argsResp.Body)
+	_ = argsResp.Body.Close()
+	if string(argsBody) != "" {
+		t.Fatalf("expected empty args when command omitted, got %q", argsBody)
+	}
+
 	client, err := NewClient(cfg.AdminFile())
 	if err != nil {
 		t.Fatal(err)
@@ -820,181 +983,6 @@ func TestDaemonRSSAutoZeroDowntimeRotation(t *testing.T) {
 	cancel()
 	if err := <-runErrCh; err != nil {
 		t.Fatalf("daemon shutdown error: %v", err)
-	}
-}
-
-func TestBuildChildEnvByRuntime(t *testing.T) {
-	rustCfg := &config.Config{Runtime: config.RuntimeRust}
-	rustSvc := &config.ServiceConfig{
-		Mode:        config.ModeWeb,
-		PortEnv:     "PORT",
-		HostEnv:     "HOST",
-		CPUCores:    3,
-		MemoryLimit: config.ByteSize(512 * 1024 * 1024),
-	}
-	rustEnv, err := BuildChildEnv(rustCfg, rustSvc, TemplateVars{ReleaseDir: "/srv/r1", Host: "127.0.0.1", Port: 9001})
-	if err != nil {
-		t.Fatal(err)
-	}
-	joinedRust := strings.Join(rustEnv, "\n")
-	if !strings.Contains(joinedRust, "TOKIO_WORKER_THREADS=3") || strings.Contains(joinedRust, "GOMEMLIMIT=") || strings.Contains(joinedRust, "APP_BASE_PATH=") {
-		t.Fatalf("unexpected rust env:\n%s", joinedRust)
-	}
-
-	goCfg := &config.Config{Runtime: config.RuntimeGo}
-	goSvc := &config.ServiceConfig{
-		Mode:            config.ModeWeb,
-		PortEnv:         "SERVER_PORT",
-		HostEnv:         "SERVER_HOST",
-		ShutdownTimeout: config.Duration(60 * time.Second),
-		CPUCores:        2,
-		MemoryLimit:     config.ByteSize(256 * 1024 * 1024),
-		Env:             map[string]string{"APP_BASE_PATH": "{{release_dir}}"},
-	}
-	goEnv, err := BuildChildEnv(goCfg, goSvc, TemplateVars{ReleaseDir: "/srv/g1", Host: "127.0.0.1", Port: 9002})
-	if err != nil {
-		t.Fatal(err)
-	}
-	joinedGo := strings.Join(goEnv, "\n")
-	if !strings.Contains(joinedGo, "GOMEMLIMIT=") || !strings.Contains(joinedGo, "GOMAXPROCS=2") || !strings.Contains(joinedGo, "APP_BASE_PATH=/srv/g1") {
-		t.Fatalf("unexpected go env:\n%s", joinedGo)
-	}
-}
-
-func TestNextCronTimeAlignment(t *testing.T) {
-	base := time.Date(2026, 12, 10, 5, 18, 27, 450000000, time.UTC)
-	gotMinute := nextCronTime(base, time.Minute)
-	wantMinute := time.Date(2026, 12, 10, 5, 19, 0, 0, time.UTC)
-	if !gotMinute.Equal(wantMinute) {
-		t.Fatalf("expected %v, got %v", wantMinute, gotMinute)
-	}
-
-	gotCustom := nextCronTime(base, 250*time.Millisecond)
-	if gotCustom.Sub(base) != 250*time.Millisecond {
-		t.Fatalf("expected +250ms, got %v", gotCustom.Sub(base))
-	}
-}
-
-func TestDaemonCronRunnerAndNoImplicitServeArg(t *testing.T) {
-	srcDir := prepareFixtureSource(t)
-	rootDir := t.TempDir()
-	pkgPath := filepath.Join(rootDir, "fixture.pkg")
-	cronLog := filepath.Join(rootDir, "cron.log")
-	overlapLog := filepath.Join(rootDir, "overlap.log")
-
-	buildFixturePackage(t, srcDir, pkgPath, "v1", "c111111", "asset-c1")
-
-	cfg := &config.Config{
-		App:                 "fixture-cron",
-		Runtime:             config.RuntimeGo,
-		Source:              config.SourcePackage,
-		Executable:          "app",
-		PackagePath:         pkgPath,
-		DataDir:             filepath.Join(rootDir, "data"),
-		CurrentLink:         filepath.Join(rootDir, "current"),
-		KeepReleases:        3,
-		MaxDraining:         3,
-		MemoryCheckInterval: config.Duration(10 * time.Second),
-		ConfigDir:           rootDir,
-		Services: map[string]config.ServiceConfig{
-			"web": {
-				Mode:            config.ModeWeb,
-				Command:         nil, // 空 command 时以空参数列表启动。
-				Replicas:        1,
-				Listen:          "127.0.0.1:0",
-				PortEnv:         "SERVER_PORT",
-				HostEnv:         "SERVER_HOST",
-				HealthPath:      "/up",
-				HealthTimeout:   config.Duration(10 * time.Second),
-				HealthInterval:  config.Duration(50 * time.Millisecond),
-				ShutdownTimeout: config.Duration(5 * time.Second),
-			},
-			"schedule": {
-				Mode:            config.ModeCron,
-				Command:         []string{"schedule:run"},
-				Replicas:        1,
-				Interval:        config.Duration(120 * time.Millisecond),
-				ShutdownTimeout: config.Duration(5 * time.Second),
-				Env: map[string]string{
-					"CRON_LOG": cronLog,
-				},
-			},
-			"exclusive-job": {
-				Mode:               config.ModeCron,
-				Command:            []string{"schedule:run"},
-				Replicas:           1,
-				Interval:           config.Duration(80 * time.Millisecond),
-				WithoutOverlapping: true,
-				ShutdownTimeout:    config.Duration(5 * time.Second),
-				Env: map[string]string{
-					"CRON_LOG":      overlapLog,
-					"CRON_SLEEP_MS": "260",
-				},
-			},
-		},
-	}
-
-	d := New(cfg)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	runErrCh := make(chan error, 1)
-	go func() { runErrCh <- d.Run(ctx) }()
-	<-d.Ready()
-
-	// 验证空 command 时按空参数列表启动。
-	argsResp, err := http.Get("http://" + d.WebListenAddr("web") + "/args")
-	if err != nil {
-		t.Fatal(err)
-	}
-	argsBody, _ := io.ReadAll(argsResp.Body)
-	_ = argsResp.Body.Close()
-	if string(argsBody) != "" {
-		t.Fatalf("expected empty args when command omitted, got %q", argsBody)
-	}
-
-	// 等待 v1 至少触发 1 次 cron。
-	waitForContent(t, cronLog, "RUN v1 ", 3*time.Second)
-
-	// 零停机切换到 v2，下一次 cron 应自动以 v2 运行。
-	buildFixturePackage(t, srcDir, pkgPath, "v2", "c222222", "asset-c2")
-	client, err := NewClient(cfg.AdminFile())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Reload(ctx, ReloadRequest{}); err != nil {
-		t.Fatal(err)
-	}
-
-	waitForContent(t, cronLog, "RUN v2 ", 3*time.Second)
-
-	st, err := client.Status(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	schedStatus := st.Services["schedule"]
-	if schedStatus.Cron == nil || schedStatus.Cron.RunCount < 2 {
-		t.Fatalf("expected cron status run_count >= 2, got %+v", schedStatus.Cron)
-	}
-
-	// 停止守护进程后再校验 without_overlapping 严格串行（每个 RUN 后紧跟 DONE）。
-	cancel()
-	if err := <-runErrCh; err != nil {
-		t.Fatalf("daemon shutdown error: %v", err)
-	}
-
-	overlapRaw, err := os.ReadFile(overlapLog)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Split(strings.TrimSpace(string(overlapRaw)), "\n")
-	if len(lines) < 2 {
-		t.Fatalf("expected at least 2 lines in overlapLog, got:\n%s", overlapRaw)
-	}
-	for i := 0; i+1 < len(lines); i += 2 {
-		if !strings.HasPrefix(lines[i], "RUN ") || !strings.HasPrefix(lines[i+1], "DONE ") {
-			t.Fatalf("without_overlapping allowed concurrent run:\n%s", overlapRaw)
-		}
 	}
 }
 

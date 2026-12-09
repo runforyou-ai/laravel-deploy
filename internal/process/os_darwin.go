@@ -1,6 +1,6 @@
 //go:build darwin
 
-package platform
+package process
 
 import (
 	"errors"
@@ -8,8 +8,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-
-	"github.com/runforyou-ai/laravel-deploy/internal/config"
 )
 
 type osLimitsHandle struct{}
@@ -23,7 +21,7 @@ func cleanupOSLimits(*osLimitsHandle) error {
 }
 
 func readRSSBytes(pid int, _ *osLimitsHandle) (int64, error) {
-	// 按进程组汇总 RSS，覆盖外层启动器派生的所有子进程。
+	// 按进程组汇总 RSS，覆盖外层启动器派生的全部子进程。
 	out, err := exec.Command("ps", "-g", strconv.Itoa(pid), "-o", "rss=").Output()
 	if err == nil {
 		if total, parseErr := sumPSRSSLines(string(out)); parseErr == nil && total > 0 {
@@ -33,11 +31,11 @@ func readRSSBytes(pid int, _ *osLimitsHandle) (int64, error) {
 
 	singleOut, err := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(pid)).Output()
 	if err != nil {
-		return 0, fmt.Errorf("platform: read rss via ps for pid %d: %w", pid, err)
+		return 0, fmt.Errorf("process: read rss via ps for pid %d: %w", pid, err)
 	}
 	total, parseErr := sumPSRSSLines(string(singleOut))
 	if parseErr != nil {
-		return 0, fmt.Errorf("platform: parse ps rss %q: %w", string(singleOut), parseErr)
+		return 0, fmt.Errorf("process: parse ps rss %q: %w", string(singleOut), parseErr)
 	}
 	return total, nil
 }
@@ -67,8 +65,3 @@ func NotifyReloading() error { return nil }
 
 // NotifyStopping 在 macOS 上为空操作。
 func NotifyStopping() error { return nil }
-
-// InstallSystemdUnit 在 macOS 上返回不支持错误。
-func InstallSystemdUnit(*config.Config, SystemdOptions) (string, error) {
-	return "", errors.New("platform: systemd install is only supported on Linux")
-}
