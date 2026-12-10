@@ -11,7 +11,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
+	"unsafe"
 )
+
+const clockMonotonic = 1
+
+var cgroupMu sync.Mutex
 
 type osLimitsHandle struct {
 	cgroupDir string
@@ -46,6 +53,9 @@ func cleanupOSLimits(h *osLimitsHandle) error {
 }
 
 func setupCgroupV2(pid int, opts StartOptions) (string, error) {
+	cgroupMu.Lock()
+	defer cgroupMu.Unlock()
+
 	selfCG, err := os.ReadFile("/proc/self/cgroup")
 	if err != nil {
 		return "", err
@@ -61,9 +71,48 @@ func setupCgroupV2(pid int, opts StartOptions) (string, error) {
 		return "", fmt.Errorf("cgroup v2 entry not found")
 	}
 
-	parentDir := filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(relPath, "/"))
-	if info, err := os.Stat(parentDir); err != nil || !info.IsDir() {
-		return "", fmt.Errorf("cgroup dir %s unavailable", parentDir)
+	currentDir := filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(relPath, "/"))
+	rootDir := currentDir
+	// cgroup v2 要求父节点无直属进程后才能开启 subtree_control，首次配置时将守护进程及既有无限制子进程迁入 supervisor 子组。
+	if filepath.Base(currentDir) != "supervisor" {
+		supDir := filepath.Join(rootDir, "supervisor")
+		if err := os.MkdirAll(supDir, 0o755); err != nil {
+			return "", fmt.Errorf("create supervisor cgroup %s: %w", supDir, err)
+		}
+		supProcs := filepath.Join(supDir, "cgroup.procs")
+		if err := os.WriteFile(supProcs, []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+			return "", fmt.Errorf("move supervisor into %s: %w", supDir, err)
+		}
+		if procsRaw, readErr := os.ReadFile(filepath.Join(rootDir, "cgroup.procs")); readErr == nil {
+			selfStr := strconv.Itoa(os.Getpid())
+			childStr := strconv.Itoa(pid)
+			for _, field := range strings.Fields(string(procsRaw)) {
+				if field == selfStr || field == childStr {
+					continue
+				}
+				if moveErr := os.WriteFile(supProcs, []byte(field), 0o644); moveErr != nil {
+					slog.Warn("process: move existing child into supervisor cgroup failed", "pid", field, "error", moveErr)
+				}
+			}
+		}
+	} else {
+		rootDir = filepath.Dir(currentDir)
+	}
+
+	if info, err := os.Stat(rootDir); err != nil || !info.IsDir() {
+		return "", fmt.Errorf("cgroup dir %s unavailable", rootDir)
+	}
+
+	// 先创建子 cgroup 并迁出新派生子进程，确保 rootDir 无直属进程后再开启 subtree_control。
+	safeID := strings.ReplaceAll(opts.ID, "#", "-")
+	childDir := filepath.Join(rootDir, fmt.Sprintf("laravel-deploy-%s-%d", safeID, pid))
+	if err := os.Mkdir(childDir, 0o755); err != nil {
+		return "", err
+	}
+
+	if err := os.WriteFile(filepath.Join(childDir, "cgroup.procs"), []byte(strconv.Itoa(pid)), 0o644); err != nil {
+		_ = os.Remove(childDir)
+		return "", err
 	}
 
 	var needControllers []string
@@ -73,19 +122,12 @@ func setupCgroupV2(pid int, opts StartOptions) (string, error) {
 	if opts.CPUCores > 0 {
 		needControllers = append(needControllers, "+cpu")
 	}
-	if len(needControllers) > 0 {
-		_ = os.WriteFile(filepath.Join(parentDir, "cgroup.subtree_control"), []byte(strings.Join(needControllers, " ")), 0o644)
+	for _, ctrl := range needControllers {
+		if err := os.WriteFile(filepath.Join(rootDir, "cgroup.subtree_control"), []byte(ctrl), 0o644); err != nil {
+			slog.Warn("process: enable cgroup controller failed", "dir", rootDir, "controller", ctrl, "error", err)
+		}
 	}
 
-	childDir := filepath.Join(parentDir, fmt.Sprintf("laravel-deploy-%s-%d", opts.ID, pid))
-	if err := os.Mkdir(childDir, 0o755); err != nil {
-		return "", err
-	}
-
-	if err := os.WriteFile(filepath.Join(childDir, "cgroup.procs"), []byte(strconv.Itoa(pid)), 0o644); err != nil {
-		_ = os.Remove(childDir)
-		return "", err
-	}
 	if opts.MemoryLimitBytes > 0 {
 		if err := os.WriteFile(filepath.Join(childDir, "memory.max"), []byte(strconv.FormatInt(opts.MemoryLimitBytes, 10)), 0o644); err != nil {
 			slog.Warn("process: write cgroup memory.max failed", "dir", childDir, "error", err)
@@ -185,9 +227,25 @@ func NotifyReady() error {
 	return sdNotify("READY=1")
 }
 
-// NotifyReloading 向 systemd 上报服务正在执行热重载。
+// NotifyReloading 向 systemd 上报服务正在执行热重载（附带 MONOTONIC_USEC 以满足 systemd 253+ 协议）。
 func NotifyReloading() error {
-	return sdNotify("RELOADING=1")
+	usec, err := monotonicMicros()
+	if err != nil {
+		return sdNotify("RELOADING=1")
+	}
+	return sdNotify(fmt.Sprintf("RELOADING=1\nMONOTONIC_USEC=%d", usec))
+}
+
+func monotonicMicros() (int64, error) {
+	var ts struct {
+		Sec  int64
+		Nsec int64
+	}
+	_, _, errno := syscall.Syscall(syscall.SYS_CLOCK_GETTIME, clockMonotonic, uintptr(unsafe.Pointer(&ts)), 0)
+	if errno != 0 {
+		return 0, errno
+	}
+	return ts.Sec*1_000_000 + ts.Nsec/1_000, nil
 }
 
 // NotifyStopping 向 systemd 上报服务正在执行优雅停机。

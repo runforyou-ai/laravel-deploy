@@ -78,7 +78,8 @@ func (d *Deployer) initSingleHost(ctx context.Context, cfg *config.Config, opts 
 	remoteDir := target.RemoteDir
 	dataDir := filepath.ToSlash(filepath.Join(remoteDir, "data"))
 
-	mkdirCmd := fmt.Sprintf("mkdir -p %s %s", ShellQuote(remoteDir), ShellQuote(dataDir))
+	mkdirCmd := fmt.Sprintf("%s mkdir -p %s %s", sudoPrefix(target), ShellQuote(remoteDir), ShellQuote(dataDir))
+	mkdirCmd = strings.TrimSpace(mkdirCmd)
 	if target.ServiceUser != "" {
 		mkdirCmd += fmt.Sprintf(" && %s chown -R %s:%s %s", sudoPrefix(target), ShellQuote(target.ServiceUser), ShellQuote(target.ServiceUser), ShellQuote(remoteDir))
 	}
@@ -173,13 +174,8 @@ func (d *Deployer) deploySingleHost(ctx context.Context, cfg *config.Config, pkg
 	}
 
 	remotePkg := remotePackagePath(cfg)
-	remotePkgStaging := remotePkg + ".new"
 	slog.Info("remote: uploading package", "release_id", pkgMeta.ReleaseID, "host", target.Host, "remote", remotePkg)
-	if err := d.Runner.Upload(ctx, target, pkgPath, remotePkgStaging); err != nil {
-		return project.PackageMeta{}, err
-	}
-	swapPkgCmd := fmt.Sprintf("chmod 0644 %s && mv -f %s %s", ShellQuote(remotePkgStaging), ShellQuote(remotePkgStaging), ShellQuote(remotePkg))
-	if err := runSSHChecked(ctx, d.Runner, target, swapPkgCmd); err != nil {
+	if err := d.uploadAndPromoteFile(ctx, target, pkgPath, remotePkg, 0o644, cfg.App+"-pkg"); err != nil {
 		return project.PackageMeta{}, fmt.Errorf("promote remote package: %w", err)
 	}
 
@@ -220,7 +216,7 @@ func (d *Deployer) RemoteReloadHosts(ctx context.Context, cfg *config.Config, ho
 
 func (d *Deployer) reloadSingleHost(ctx context.Context, cfg *config.Config, pkgPath, gitRef string) error {
 	target := cfg.Target
-	cmd := fmt.Sprintf("%s %s reload -c %s", sudoPrefix(target), ShellQuote(target.DeployBin), ShellQuote(remoteConfigPath(cfg)))
+	cmd := strings.TrimSpace(fmt.Sprintf("%s %s reload -c %s", serviceExecPrefix(target), ShellQuote(target.DeployBin), ShellQuote(remoteConfigPath(cfg))))
 	if pkgPath != "" {
 		cmd += " --package " + ShellQuote(pkgPath)
 	}
@@ -242,7 +238,7 @@ func (d *Deployer) RemoteRollbackHosts(ctx context.Context, cfg *config.Config, 
 			return err
 		}
 		slog.Info("remote: rolling back host", "name", h.Name, "host", h.Target.Host)
-		cmd := fmt.Sprintf("%s %s rollback -c %s", sudoPrefix(h.Target), ShellQuote(h.Target.DeployBin), ShellQuote(remoteConfigPath(hostCfg)))
+		cmd := strings.TrimSpace(fmt.Sprintf("%s %s rollback -c %s", serviceExecPrefix(h.Target), ShellQuote(h.Target.DeployBin), ShellQuote(remoteConfigPath(hostCfg))))
 		if releaseID != "" {
 			cmd += " --release " + ShellQuote(releaseID)
 		}
@@ -296,7 +292,7 @@ func (d *Deployer) RemoteStatusHosts(ctx context.Context, cfg *config.Config, ho
 
 func (d *Deployer) statusSingleHost(ctx context.Context, cfg *config.Config) (daemon.StatusResponse, error) {
 	target := cfg.Target
-	cmd := fmt.Sprintf("%s %s status -c %s --json", sudoPrefix(target), ShellQuote(target.DeployBin), ShellQuote(remoteConfigPath(cfg)))
+	cmd := strings.TrimSpace(fmt.Sprintf("%s %s status -c %s --json", serviceExecPrefix(target), ShellQuote(target.DeployBin), ShellQuote(remoteConfigPath(cfg))))
 	var stdout, stderr bytes.Buffer
 	if err := d.Runner.RunSSH(ctx, target, cmd, &stdout, &stderr); err != nil {
 		return daemon.StatusResponse{}, fmt.Errorf("remote status failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
@@ -315,7 +311,7 @@ func (d *Deployer) RemoteExec(ctx context.Context, cfg *config.Config, hostFilte
 		return err
 	}
 	slog.Info("remote: executing app command on host", "name", chosen.Name, "host", chosen.Target.Host)
-	cmd := fmt.Sprintf("%s %s exec -c %s", sudoPrefix(hostCfg.Target), ShellQuote(hostCfg.Target.DeployBin), ShellQuote(remoteConfigPath(hostCfg)))
+	cmd := strings.TrimSpace(fmt.Sprintf("%s %s exec -c %s", serviceExecPrefix(hostCfg.Target), ShellQuote(hostCfg.Target.DeployBin), ShellQuote(remoteConfigPath(hostCfg))))
 	if releaseID != "" {
 		cmd += " --release " + ShellQuote(releaseID)
 	}
@@ -412,17 +408,12 @@ func (d *Deployer) syncRemoteConfigs(ctx context.Context, cfg *config.Config) (b
 			return false, fmt.Errorf("target env_file %s: %w", target.EnvFile, err)
 		}
 		hasEnv = true
-		envDest := remoteEnvPath(cfg)
-		envStage := envDest + ".new"
-		if err := d.Runner.Upload(ctx, target, target.EnvFile, envStage); err != nil {
-			return false, err
-		}
-		cmd := fmt.Sprintf("chmod 0600 %s && mv -f %s %s", ShellQuote(envStage), ShellQuote(envStage), ShellQuote(envDest))
-		if err := runSSHChecked(ctx, d.Runner, target, cmd); err != nil {
+		if err := d.uploadAndPromoteFile(ctx, target, target.EnvFile, remoteEnvPath(cfg), 0o600, cfg.App+"-env"); err != nil {
 			return false, err
 		}
 	} else {
-		if err := d.Runner.RunSSH(ctx, target, fmt.Sprintf("test -f %s", ShellQuote(remoteEnvPath(cfg))), ioDiscard{}, ioDiscard{}); err == nil {
+		testCmd := strings.TrimSpace(fmt.Sprintf("%s test -f %s", serviceExecPrefix(target), ShellQuote(remoteEnvPath(cfg))))
+		if err := d.Runner.RunSSH(ctx, target, testCmd, ioDiscard{}, ioDiscard{}); err == nil {
 			hasEnv = true
 		}
 	}
@@ -431,33 +422,83 @@ func (d *Deployer) syncRemoteConfigs(ctx context.Context, cfg *config.Config) (b
 	if err != nil {
 		return false, err
 	}
-	cfgStage := remoteConfigPath(cfg) + ".new"
-	if err := d.uploadContent(ctx, target, remoteYAML, cfgStage); err != nil {
-		return false, err
-	}
-	swapCfgCmd := fmt.Sprintf("chmod 0644 %s && mv -f %s %s", ShellQuote(cfgStage), ShellQuote(cfgStage), ShellQuote(remoteConfigPath(cfg)))
-	if err := runSSHChecked(ctx, d.Runner, target, swapCfgCmd); err != nil {
+	if err := d.uploadContentAndPromote(ctx, target, remoteYAML, remoteConfigPath(cfg), 0o644, cfg.App+"-yaml"); err != nil {
 		return false, err
 	}
 	return hasEnv, nil
 }
 
-func (d *Deployer) uploadContent(ctx context.Context, target config.TargetConfig, data []byte, remotePath string) error {
-	f, err := os.CreateTemp("", "laravel-deploy-upload-*")
+// uploadAndPromoteFile 上传本地文件并用目标目录内原子 mv 落盘，启用 sudo 时先经 /tmp 中转并设置 service_user 属主。
+func (d *Deployer) uploadAndPromoteFile(ctx context.Context, target config.TargetConfig, localPath, remoteDest string, mode os.FileMode, stageTag string) error {
+	stageNew := remoteDest + ".new"
+	if target.UseSudo {
+		tmpUpload := fmt.Sprintf("/tmp/laravel-deploy-stage-%s.tmp", stageTag)
+		if err := d.Runner.Upload(ctx, target, localPath, tmpUpload); err != nil {
+			return err
+		}
+		cmds := []string{
+			fmt.Sprintf("sudo mv -f %s %s", ShellQuote(tmpUpload), ShellQuote(stageNew)),
+		}
+		if target.ServiceUser != "" {
+			cmds = append(cmds, fmt.Sprintf("sudo chown %s:%s %s", ShellQuote(target.ServiceUser), ShellQuote(target.ServiceUser), ShellQuote(stageNew)))
+		}
+		cmds = append(cmds,
+			fmt.Sprintf("sudo chmod %04o %s", mode, ShellQuote(stageNew)),
+			fmt.Sprintf("sudo mv -f %s %s", ShellQuote(stageNew), ShellQuote(remoteDest)),
+		)
+		return runSSHChecked(ctx, d.Runner, target, strings.Join(cmds, " && "))
+	}
+
+	if err := d.Runner.Upload(ctx, target, localPath, stageNew); err != nil {
+		return err
+	}
+	var cmds []string
+	if target.ServiceUser != "" {
+		cmds = append(cmds, fmt.Sprintf("chown %s:%s %s", ShellQuote(target.ServiceUser), ShellQuote(target.ServiceUser), ShellQuote(stageNew)))
+	}
+	cmds = append(cmds,
+		fmt.Sprintf("chmod %04o %s", mode, ShellQuote(stageNew)),
+		fmt.Sprintf("mv -f %s %s", ShellQuote(stageNew), ShellQuote(remoteDest)),
+	)
+	return runSSHChecked(ctx, d.Runner, target, strings.Join(cmds, " && "))
+}
+
+func (d *Deployer) uploadContentAndPromote(ctx context.Context, target config.TargetConfig, data []byte, remoteDest string, mode os.FileMode, stageTag string) error {
+	tmpLocal, cleanup, err := writeTempUploadFile(data)
 	if err != nil {
 		return err
 	}
+	defer cleanup()
+	return d.uploadAndPromoteFile(ctx, target, tmpLocal, remoteDest, mode, stageTag)
+}
+
+func (d *Deployer) uploadContent(ctx context.Context, target config.TargetConfig, data []byte, remotePath string) error {
+	tmpLocal, cleanup, err := writeTempUploadFile(data)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	return d.Runner.Upload(ctx, target, tmpLocal, remotePath)
+}
+
+func writeTempUploadFile(data []byte) (string, func(), error) {
+	f, err := os.CreateTemp("", "laravel-deploy-upload-*")
+	if err != nil {
+		return "", nil, err
+	}
 	tmpLocal := f.Name()
-	defer os.Remove(tmpLocal)
+	cleanup := func() { _ = os.Remove(tmpLocal) }
 
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		return err
+		cleanup()
+		return "", nil, err
 	}
 	if err := f.Close(); err != nil {
-		return err
+		cleanup()
+		return "", nil, err
 	}
-	return d.Runner.Upload(ctx, target, tmpLocal, remotePath)
+	return tmpLocal, cleanup, nil
 }
 
 func (d *Deployer) waitRemoteRelease(ctx context.Context, cfg *config.Config, wantReleaseID string, timeout time.Duration) error {
@@ -493,6 +534,14 @@ func sudoPrefix(target config.TargetConfig) string {
 		return "sudo"
 	}
 	return ""
+}
+
+// serviceExecPrefix 返回在远程以守护进程属主身份执行 reload/rollback/status/exec 的命令前缀。
+func serviceExecPrefix(target config.TargetConfig) string {
+	if target.UseSudo && target.ServiceUser != "" {
+		return "sudo -u " + ShellQuote(target.ServiceUser)
+	}
+	return sudoPrefix(target)
 }
 
 type ioDiscard struct{}

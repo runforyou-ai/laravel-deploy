@@ -55,6 +55,7 @@ func RenderSystemdUnit(cfg *config.Config, opt SystemdOptions) string {
 	fmt.Fprintf(&b, "KillMode=mixed\n")
 	fmt.Fprintf(&b, "OOMScoreAdjust=-500\n")
 	fmt.Fprintf(&b, "Delegate=yes\n")
+	fmt.Fprintf(&b, "MemoryAccounting=yes\n")
 	fmt.Fprintf(&b, "LimitNOFILE=65536\n\n")
 
 	fmt.Fprintf(&b, "[Install]\n")

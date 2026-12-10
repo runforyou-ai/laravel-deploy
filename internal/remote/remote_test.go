@@ -174,8 +174,11 @@ func TestDeployerInitPackageDeployAndRestart(t *testing.T) {
 	}
 	joinedSSH := strings.Join(cmds, "\n")
 	for _, want := range []string{
-		"mkdir -p '/srv/apps/omi-router' '/srv/apps/omi-router/data'",
+		"sudo mkdir -p '/srv/apps/omi-router' '/srv/apps/omi-router/data'",
+		"sudo chown -R 'omi':'omi' '/srv/apps/omi-router'",
 		"sudo install -m 0755 '/tmp/laravel-deploy-deploy-omi-router.bin' '/usr/local/bin/laravel-deploy'",
+		"sudo chown 'omi':'omi' '/srv/apps/omi-router/omi-router.env.new'",
+		"sudo chmod 0600 '/srv/apps/omi-router/omi-router.env.new'",
 		"sudo systemctl daemon-reload",
 		"sudo systemctl enable 'omi-router.service'",
 	} {
@@ -189,6 +192,14 @@ func TestDeployerInitPackageDeployAndRestart(t *testing.T) {
 	meta, err := d.Deploy(ctx, cfg, DeployOptions{})
 	if err != nil || meta.ReleaseID == "" {
 		t.Fatalf("Deploy failed: meta=%+v err=%v", meta, err)
+	}
+
+	runner.sshCalls = nil
+	if err := d.RemoteExec(ctx, cfg, "", "", []string{"migrate"}); err != nil {
+		t.Fatalf("RemoteExec failed: %v", err)
+	}
+	if len(runner.sshCalls) != 1 || !strings.Contains(runner.sshCalls[0].cmd, "sudo -u 'omi' '/usr/local/bin/laravel-deploy' exec") {
+		t.Fatalf("expected RemoteExec to run as service_user omi, got %+v", runner.sshCalls)
 	}
 
 	runner.sshCalls = nil
@@ -236,7 +247,7 @@ func TestDeployerMultiHostDeclaredOrderRolloutTrimAndTargeting(t *testing.T) {
 
 	uploadedYAMLByHost := make(map[string]string)
 	for _, up := range runner.uploads {
-		if strings.HasSuffix(up.remotePath, "laravel-deploy.yaml.new") {
+		if strings.HasSuffix(up.remotePath, "omi-router-yaml.tmp") || strings.HasSuffix(up.remotePath, "laravel-deploy.yaml.new") {
 			uploadedYAMLByHost[up.host] = up.content
 		}
 	}
@@ -301,7 +312,7 @@ func TestDeployerGitSource(t *testing.T) {
 	joined := strings.Join(cmds, "\n")
 	for _, want := range []string{
 		"sudo systemctl start 'omi-router.service'",
-		"sudo '/usr/local/bin/laravel-deploy' reload -c '/srv/apps/omi-router/laravel-deploy.yaml' --ref 'v1.2.3'",
+		"sudo -u 'omi' '/usr/local/bin/laravel-deploy' reload -c '/srv/apps/omi-router/laravel-deploy.yaml' --ref 'v1.2.3'",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("Git Deploy missing ssh command %q:\n%s", want, joined)
