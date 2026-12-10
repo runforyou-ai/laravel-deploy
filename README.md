@@ -9,7 +9,7 @@ cmd/laravel-deploy/      # 薄 CLI 入口（参数解析与分发）
   internal/config/       # 配置解析（YAML 强校验、go/rust/php 预设、rollout 编排、多机拓扑与按节点裁剪）
   internal/project/      # 本地项目封装（本地构建 build.command、单文件 .pkg 打包与元数据）
   internal/process/      # 宿主机版本目录、跨平台子进程与通用监管（解压/Git 镜像构建/软链/环境变量/崩溃自愈/RSS/cgroup）
-  internal/rollout/      # 按进程类别拆分的零停机部署策略（web L7 流式反代 / worker 并行及 queue:restart / singleton / schedule）
+  internal/rollout/      # 按进程类别拆分的发布策略（web L7 流式反代零停机 / worker 优雅停旧再拉新 / schedule）
   internal/daemon/       # 服务端守护进程协调层（rollout 流程执行、部署互斥锁、state.json、本地管理 API）
   internal/remote/       # 远程服务器操作（SSH/SCP 封装、systemd 渲染安装启停、单机/多机滚动发布）
 ```
@@ -21,12 +21,11 @@ cmd/laravel-deploy/      # 薄 CLI 入口（参数解析与分发）
   - **Laravel Rust**：自动注入 `TOKIO_WORKER_THREADS` 与端口环境变量；
   - **Laravel PHP (FrankenPHP Octane)**：直接使用宿主机已安装的 `frankenphp`，动态分配隔离 `{{port}}`、配合 `Caddyfile` 的 `admin off` 关闭管理端口、自动 `.env` 软链与进程组总 RSS 统计。
 - **自定义声明式 `rollout` 编排**：
-  - 未配置 `rollout` 时按 `web` → `worker` → `singleton` → `schedule` 默认切换；
+  - 未配置 `rollout` 时按 `web` → `worker` → `schedule` 默认切换；
   - 需要控制迁移或服务上线顺序时，可在 `rollout:` 中自由编排 `run`（支持 `on: primary` 或 `on: all`）、`service` 与 `mode` 步骤（`rollback` 自动跳过 `run` 步骤）。
-- **四类进程零停机策略**：
-  - `web`：内置 L7 流式反代（`FlushInterval: -1`、`RWMutex` + `WaitGroup` 精确排空），探活 2xx 后原子切流，完美支持 SSE 与长连接；
-  - `worker`：多副本并行启动并同时完成 `min_ready` 校验；配置 `restart_command`（如 Laravel `queue:restart`）时发送优雅重启信号，旧进程跑完当前 Job 退出即以 0 退避补齐新版本（不翻倍峰值内存），且正常 exit 0 回收自动拉起；
-  - `singleton`：独占常驻进程（如机器人长连接、独占锁/端口守护），支持严格先停后起或立即切新；
+- **三类进程调度与发布策略**：
+  - `web`：内置 L7 流式反代（`FlushInterval: -1`、`RWMutex` + `WaitGroup` 精确排空），探活 2xx 后原子切流、后台排空在途请求，完美支持 SSE 与长连接；
+  - `worker`：统一托管队列多副本与独立后台常驻业务（如长连接机器人）；发布时先优雅停止全部旧实例（配了 `restart_command` 如 `queue:restart` 则发信号等其跑完当前 Job 退出，否则发 `SIGTERM`），再并行拉起新版本并校验 `min_ready`；运行中崩溃或 `--max-time` 正常退出自动拉起；
   - `schedule`：极简整分钟（`xx:xx:00`，等效 `* * * * * schedule:run`）触发器，互斥与异常留给 Laravel 框架自身处理，仅保障版本目录不提前清理与停机优雅收尾。
 - **多机角色拓扑与声明式滚动顺序**：
   - `deploy/targets/<target>/laravel-deploy.yaml` 支持 `hosts` 列表为每台机器分配不同 `services` 与 `overrides`，严格按 `hosts` 声明顺序逐台滚动发布，并自动按节点身份裁剪远端配置与 `rollout` 步骤。

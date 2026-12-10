@@ -13,7 +13,7 @@ import (
 	"github.com/runforyou-ai/laravel-deploy/internal/process"
 )
 
-// WorkerManager 管理全部 mode=worker 后台常驻队列/消费进程，支持并行起新与 Laravel queue:restart 优雅交接。
+// WorkerManager 管理全部 mode=worker 后台常驻进程（队列多副本与单副本独占常驻），发布采用优雅停旧再并行拉新。
 type WorkerManager struct {
 	cfg *config.Config
 	sup *process.Supervisor
@@ -22,7 +22,7 @@ type WorkerManager struct {
 	lastRestart map[string]time.Time
 }
 
-// NewWorkerManager 创建 Worker 零停机部署管理器。
+// NewWorkerManager 创建 Worker 进程管理器。
 func NewWorkerManager(cfg *config.Config, sup *process.Supervisor, onRotate func(*process.Instance, config.ServiceConfig)) *WorkerManager {
 	m := &WorkerManager{
 		cfg:         cfg,
@@ -40,36 +40,98 @@ func NewWorkerManager(cfg *config.Config, sup *process.Supervisor, onRotate func
 	return m
 }
 
-// RolloutServices 按策略切换指定 worker 服务（标准并行交接或基于 restart_command 的信号补位交接）。
+// RolloutServices 优雅停止旧版本 worker 实例后，并行启动新版本副本并校验 min_ready。
 func (m *WorkerManager) RolloutServices(ctx context.Context, svcNames []string, res process.ReleaseResult) error {
 	if len(svcNames) == 0 {
 		return nil
 	}
 
-	var standardNames []string
-	var restartNames []string
+	restartOld := make(map[string][]*process.Instance)
+	standardOld := make(map[string][]*process.Instance)
+	var restartSvcNames []string
+
 	for _, name := range svcNames {
 		svc := m.cfg.Services[name]
-		if len(svc.RestartCommand) > 0 && len(m.sup.ActiveList(name)) > 0 {
-			restartNames = append(restartNames, name)
+		list := m.sup.ActiveList(name)
+		if len(list) == 0 {
+			continue
+		}
+		if len(svc.RestartCommand) > 0 {
+			restartOld[name] = list
+			restartSvcNames = append(restartSvcNames, name)
 		} else {
-			standardNames = append(standardNames, name)
+			standardOld[name] = list
 		}
 	}
 
-	if err := m.rolloutStandard(ctx, standardNames, res); err != nil {
-		return err
-	}
-	return m.rolloutViaRestartCommand(ctx, restartNames, res)
-}
+	// 对配置了 restart_command 的服务先标记退场并触发优雅信号，失败时立即回滚标记并保留全部旧实例在线。
+	if len(restartSvcNames) > 0 {
+		var marked []*process.Instance
+		for _, name := range restartSvcNames {
+			for _, inst := range restartOld[name] {
+				m.sup.MarkDraining(inst)
+				marked = append(marked, inst)
+			}
+		}
 
-func (m *WorkerManager) rolloutStandard(ctx context.Context, svcNames []string, res process.ReleaseResult) error {
-	if len(svcNames) == 0 {
-		return nil
+		ranCmds := make(map[string]struct{})
+		for _, name := range restartSvcNames {
+			svc := m.cfg.Services[name]
+			cmdKey := strings.Join(svc.RestartCommand, "\x00")
+			if _, done := ranCmds[cmdKey]; done {
+				continue
+			}
+			ranCmds[cmdKey] = struct{}{}
+
+			if err := m.waitTimestampGranularity(ctx, cmdKey); err != nil {
+				for _, inst := range marked {
+					m.sup.UnmarkDraining(inst)
+				}
+				return err
+			}
+
+			slog.Info("rollout: executing worker restart_command", "service", name, "args", svc.RestartCommand, "release_id", res.Meta.ReleaseID)
+			if err := process.RunAppCommand(ctx, m.cfg, res, svc.RestartCommand, nil, os.Stdout, os.Stderr); err != nil {
+				for _, inst := range marked {
+					m.sup.UnmarkDraining(inst)
+				}
+				return fmt.Errorf("worker restart_command %v failed: %w", svc.RestartCommand, err)
+			}
+
+			m.mu.Lock()
+			m.lastRestart[cmdKey] = time.Now()
+			m.mu.Unlock()
+		}
 	}
+
+	// 并行等待全部旧实例优雅退出（已发 restart_command 的等其自行退出，其余发 SIGTERM）。
+	var stopWG sync.WaitGroup
+	for _, name := range svcNames {
+		timeout := m.cfg.Services[name].ShutdownTimeout.Std()
+		if _, viaCmd := restartOld[name]; viaCmd {
+			for _, oldInst := range m.sup.TakeActive(name) {
+				stopWG.Add(1)
+				go func(inst *process.Instance, to time.Duration) {
+					defer stopWG.Done()
+					m.sup.WaitDrained(inst, to)
+				}(oldInst, timeout)
+			}
+			continue
+		}
+		if _, viaSignal := standardOld[name]; viaSignal {
+			for _, oldInst := range m.sup.TakeActive(name) {
+				stopWG.Add(1)
+				go func(inst *process.Instance, to time.Duration) {
+					defer stopWG.Done()
+					m.sup.DrainAndStop(inst, to)
+				}(oldInst, timeout)
+			}
+		}
+	}
+	stopWG.Wait()
 
 	staged := make(map[string][]*process.Instance, len(svcNames))
-	cleanup := func() {
+	cleanupStaged := func() {
 		for _, list := range staged {
 			for _, inst := range list {
 				if inst != nil {
@@ -83,34 +145,19 @@ func (m *WorkerManager) rolloutStandard(ctx context.Context, svcNames []string, 
 		svc := m.cfg.Services[name]
 		list, err := m.startReplicasParallel(ctx, name, svc, res)
 		if err != nil {
-			cleanup()
+			cleanupStaged()
 			return err
 		}
 		staged[name] = list
 	}
 
-	type drainItem struct {
-		inst    *process.Instance
-		timeout time.Duration
-	}
-	var toDrain []drainItem
-
-	for _, name := range svcNames {
-		oldList := m.sup.SwapActive(name, staged[name], res)
-		timeout := m.cfg.Services[name].ShutdownTimeout.Std()
-		for _, oldInst := range oldList {
-			toDrain = append(toDrain, drainItem{inst: oldInst, timeout: timeout})
-		}
-	}
-
 	for _, name := range svcNames {
 		svc := m.cfg.Services[name]
-		for _, inst := range staged[name] {
+		list := staged[name]
+		m.sup.SetActive(name, list)
+		for _, inst := range list {
 			m.sup.AttachMonitor(inst, svc)
 		}
-	}
-	for _, item := range toDrain {
-		m.sup.StartDrainAsync(item.inst, item.timeout)
 	}
 	return nil
 }
@@ -155,65 +202,6 @@ func (m *WorkerManager) startReplicasParallel(ctx context.Context, svcName strin
 		return nil, fmt.Errorf("start worker service %q: %w", svcName, firstErr)
 	}
 	return insts, nil
-}
-
-func (m *WorkerManager) rolloutViaRestartCommand(ctx context.Context, svcNames []string, res process.ReleaseResult) error {
-	if len(svcNames) == 0 {
-		return nil
-	}
-
-	type markedGroup struct {
-		svcName string
-		prevRel process.ReleaseResult
-		marked  []*process.Instance
-	}
-	var groups []markedGroup
-
-	// 预先标记全部关联服务为 retiring 并指向目标新版本，保证旧进程退出即无缝补位新版本。
-	for _, name := range svcNames {
-		prevRel, _ := m.sup.DesiredRelease(name)
-		marked := m.sup.MarkActiveRetiring(name, res)
-		groups = append(groups, markedGroup{svcName: name, prevRel: prevRel, marked: marked})
-	}
-
-	rollbackMarks := func() {
-		for _, g := range groups {
-			m.sup.UnmarkRetiring(g.svcName, g.prevRel, g.marked)
-		}
-	}
-
-	ranCmds := make(map[string]struct{})
-	for _, name := range svcNames {
-		svc := m.cfg.Services[name]
-		cmdKey := strings.Join(svc.RestartCommand, "\x00")
-		if _, done := ranCmds[cmdKey]; done {
-			continue
-		}
-		ranCmds[cmdKey] = struct{}{}
-
-		if err := m.waitTimestampGranularity(ctx, cmdKey); err != nil {
-			rollbackMarks()
-			return err
-		}
-
-		slog.Info("rollout: executing worker restart_command", "service", name, "args", svc.RestartCommand, "release_id", res.Meta.ReleaseID)
-		if err := process.RunAppCommand(ctx, m.cfg, res, svc.RestartCommand, nil, os.Stdout, os.Stderr); err != nil {
-			rollbackMarks()
-			return fmt.Errorf("worker restart_command %v failed: %w", svc.RestartCommand, err)
-		}
-
-		m.mu.Lock()
-		m.lastRestart[cmdKey] = time.Now()
-		m.mu.Unlock()
-	}
-
-	for _, g := range groups {
-		timeout := m.cfg.Services[g.svcName].ShutdownTimeout.Std()
-		for _, inst := range g.marked {
-			m.sup.WatchRetiringFallback(inst, timeout)
-		}
-	}
-	return nil
 }
 
 // waitTimestampGranularity 保证两次相邻 queue:restart 之间至少间隔 1.1 秒以兼容 PHP 秒级时间戳比对。

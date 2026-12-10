@@ -36,7 +36,6 @@ type Instance struct {
 	WaitErr   error
 
 	Draining atomic.Bool
-	Retiring atomic.Bool
 	Stopped  atomic.Bool
 	Dead     atomic.Bool
 	Rotating atomic.Bool
@@ -88,7 +87,6 @@ type Supervisor struct {
 	mu           sync.Mutex
 	active       map[string][]*Instance
 	draining     map[string]*Instance
-	desired      map[string]ReleaseResult
 	hooks        map[string]LifecycleHooks
 	seq          atomic.Uint64
 	shuttingDown atomic.Bool
@@ -105,7 +103,6 @@ func NewSupervisor(cfg *config.Config, onPrune func()) *Supervisor {
 		onPrune:  onPrune,
 		active:   make(map[string][]*Instance),
 		draining: make(map[string]*Instance),
-		desired:  make(map[string]ReleaseResult),
 		hooks:    make(map[string]LifecycleHooks),
 		stopCh:   make(chan struct{}),
 	}
@@ -157,27 +154,11 @@ func (s *Supervisor) ProtectedReleaseIDs() map[string]struct{} {
 	return protected
 }
 
-// SetDesiredRelease 设置服务目标期望版本（供 queue:restart 退场补位使用）。
-func (s *Supervisor) SetDesiredRelease(svcName string, rel ReleaseResult) {
-	s.mu.Lock()
-	s.desired[svcName] = rel
-	s.mu.Unlock()
-}
-
-// DesiredRelease 查询服务最新目标版本。
-func (s *Supervisor) DesiredRelease(svcName string) (ReleaseResult, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rel, ok := s.desired[svcName]
-	return rel, ok
-}
-
-// SwapActive 原子替换指定服务的活跃实例列表，同时更新目标版本并返回旧活跃列表。
-func (s *Supervisor) SwapActive(svcName string, next []*Instance, rel ReleaseResult) []*Instance {
+// SwapActive 原子替换指定服务的活跃实例列表并返回旧活跃列表。
+func (s *Supervisor) SwapActive(svcName string, next []*Instance) []*Instance {
 	s.mu.Lock()
 	old := s.active[svcName]
 	s.active[svcName] = next
-	s.desired[svcName] = rel
 	s.mu.Unlock()
 	return old
 }
@@ -191,11 +172,10 @@ func (s *Supervisor) TakeActive(svcName string) []*Instance {
 	return old
 }
 
-// SetActive 设置指定服务的活跃实例列表及目标版本。
-func (s *Supervisor) SetActive(svcName string, list []*Instance, rel ReleaseResult) {
+// SetActive 设置指定服务的活跃实例列表。
+func (s *Supervisor) SetActive(svcName string, list []*Instance) {
 	s.mu.Lock()
 	s.active[svcName] = list
-	s.desired[svcName] = rel
 	s.mu.Unlock()
 }
 
@@ -209,32 +189,19 @@ func (s *Supervisor) ActiveList(svcName string) []*Instance {
 	return out
 }
 
-// MarkActiveRetiring 将服务当前活跃实例标记为 retiring 并计入 draining 保护旧版本，返回标记实例副本。
-func (s *Supervisor) MarkActiveRetiring(svcName string, newRel ReleaseResult) []*Instance {
+// MarkDraining 将实例标记为排空退场并计入 draining 映射以抑制退出重拉与保护旧版本目录。
+func (s *Supervisor) MarkDraining(inst *Instance) {
+	inst.Draining.Store(true)
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.desired[svcName] = newRel
-	list := s.active[svcName]
-	marked := make([]*Instance, 0, len(list))
-	for _, inst := range list {
-		inst.Retiring.Store(true)
-		s.draining[inst.ID] = inst
-		marked = append(marked, inst)
-	}
-	return marked
+	s.draining[inst.ID] = inst
+	s.mu.Unlock()
 }
 
-// UnmarkRetiring 在 queue:restart 命令失败时恢复受影响实例的 retiring 状态。
-func (s *Supervisor) UnmarkRetiring(svcName string, prevRel ReleaseResult, insts []*Instance) {
+// UnmarkDraining 在触发退场命令失败时恢复实例的正常运行标记。
+func (s *Supervisor) UnmarkDraining(inst *Instance) {
+	inst.Draining.Store(false)
 	s.mu.Lock()
-	if prevRel.Meta.ReleaseID != "" {
-		s.desired[svcName] = prevRel
-	}
-	for _, inst := range insts {
-		inst.Retiring.Store(false)
-		delete(s.draining, inst.ID)
-	}
+	delete(s.draining, inst.ID)
 	s.mu.Unlock()
 }
 
@@ -376,39 +343,52 @@ func (s *Supervisor) StopDirect(inst *Instance, timeout time.Duration) {
 	_ = inst.Proc.Close()
 }
 
-// WatchRetiringFallback 为通过 queue:restart 退场的旧实例设置兜底强杀超时，防止长期卡死。
-func (s *Supervisor) WatchRetiringFallback(inst *Instance, timeout time.Duration) {
-	s.drainWG.Add(1)
-	go func() {
-		defer s.drainWG.Done()
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-
-		select {
-		case <-inst.DoneCh:
-			return
-		case <-s.stopCh:
-			return
-		case <-timer.C:
-			if !inst.Retiring.Load() || s.shuttingDown.Load() {
-				return
-			}
-			slog.Warn("process: retiring worker timed out after restart_command, sending stop signal",
-				"service", inst.Service, "id", inst.ID, "pid", inst.Proc.PID(), "timeout", timeout)
-			_ = inst.Proc.GracefulStop()
-			grace := time.NewTimer(5 * time.Second)
-			defer grace.Stop()
-			select {
-			case <-inst.DoneCh:
-			case <-grace.C:
-				_ = inst.Proc.ForceKill()
-				<-inst.DoneCh
-			}
+// WaitDrained 等待已收到停机信号（如 queue:restart）的旧实例自行退出，超时后强制停止并回收资源。
+func (s *Supervisor) WaitDrained(inst *Instance, timeout time.Duration) {
+	s.MarkDraining(inst)
+	defer func() {
+		s.mu.Lock()
+		delete(s.draining, inst.ID)
+		s.mu.Unlock()
+		if s.onPrune != nil {
+			s.onPrune()
 		}
 	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-inst.DoneCh:
+	case <-s.stopCh:
+		_ = inst.Proc.GracefulStop()
+		grace := time.NewTimer(5 * time.Second)
+		select {
+		case <-inst.DoneCh:
+			grace.Stop()
+		case <-grace.C:
+			_ = inst.Proc.ForceKill()
+			<-inst.DoneCh
+		}
+	case <-timer.C:
+		slog.Warn("process: worker drain timed out, sending stop signal",
+			"service", inst.Service, "id", inst.ID, "pid", inst.Proc.PID(), "timeout", timeout)
+		_ = inst.Proc.GracefulStop()
+		grace := time.NewTimer(5 * time.Second)
+		select {
+		case <-inst.DoneCh:
+			grace.Stop()
+		case <-grace.C:
+			_ = inst.Proc.ForceKill()
+			<-inst.DoneCh
+		}
+	}
+
+	_ = inst.Proc.Close()
+	slog.Info("process: old instance exited cleanly", "service", inst.Service, "id", inst.ID, "pid", inst.Proc.PID())
 }
 
-// AttachMonitor 启动对受管实例退出的持续监控（涵盖退场补位、正常退出重拉与崩溃指数退避自愈）。
+// AttachMonitor 启动对受管实例退出的持续监控（涵盖正常退出重拉与崩溃指数退避自愈）。
 func (s *Supervisor) AttachMonitor(inst *Instance, svc config.ServiceConfig) {
 	go s.monitorInstance(inst, svc)
 }
@@ -419,28 +399,19 @@ func (s *Supervisor) monitorInstance(inst *Instance, svc config.ServiceConfig) {
 		return
 	}
 
-	isRetiring := inst.Retiring.Load()
 	inst.Dead.Store(true)
 
 	s.mu.Lock()
 	hooks := s.hooks[inst.Service]
 	s.mu.Unlock()
 
-	if isRetiring {
-		slog.Info("process: retiring instance exited gracefully, spawning target release",
-			"service", inst.Service, "id", inst.ID, "pid", inst.Proc.PID(), "old_release", inst.ReleaseID)
-		s.mu.Lock()
-		delete(s.draining, inst.ID)
-		s.mu.Unlock()
+	if hooks.OnUnexpectedExit != nil {
+		hooks.OnUnexpectedExit(inst)
+	}
+	if inst.WaitErr == nil {
+		slog.Info("process: instance exited cleanly, respawning", "service", inst.Service, "id", inst.ID, "pid", inst.Proc.PID())
 	} else {
-		if hooks.OnUnexpectedExit != nil {
-			hooks.OnUnexpectedExit(inst)
-		}
-		if inst.WaitErr == nil {
-			slog.Info("process: instance exited cleanly, respawning", "service", inst.Service, "id", inst.ID, "pid", inst.Proc.PID())
-		} else {
-			slog.Warn("process: instance exited unexpectedly", "service", inst.Service, "id", inst.ID, "pid", inst.Proc.PID(), "error", inst.WaitErr)
-		}
+		slog.Warn("process: instance exited unexpectedly", "service", inst.Service, "id", inst.ID, "pid", inst.Proc.PID(), "error", inst.WaitErr)
 	}
 
 	if inst.Drain != nil {
@@ -457,8 +428,6 @@ func (s *Supervisor) monitorInstance(inst *Instance, svc config.ServiceConfig) {
 
 	var backoff time.Duration
 	switch {
-	case isRetiring:
-		backoff = 0
 	case inst.WaitErr == nil:
 		if time.Since(inst.StartedAt) < max(5*time.Second, svc.MinReady.Std()) {
 			backoff = 500 * time.Millisecond
@@ -468,7 +437,7 @@ func (s *Supervisor) monitorInstance(inst *Instance, svc config.ServiceConfig) {
 	}
 
 	currentID := inst.ID
-	fallbackRes := ReleaseResult{
+	targetRes := ReleaseResult{
 		Meta:       project.PackageMeta{ReleaseID: inst.ReleaseID},
 		ReleaseDir: inst.ReleaseDir,
 		BinaryPath: inst.BinaryPath,
@@ -486,13 +455,6 @@ func (s *Supervisor) monitorInstance(inst *Instance, svc config.ServiceConfig) {
 		}
 		if s.shuttingDown.Load() || !s.IsInstanceActive(inst.Service, currentID) {
 			return
-		}
-
-		targetRes := fallbackRes
-		if isRetiring {
-			if desired, ok := s.DesiredRelease(inst.Service); ok {
-				targetRes = desired
-			}
 		}
 
 		startFn := s.StartSimple
@@ -521,9 +483,6 @@ func (s *Supervisor) monitorInstance(inst *Instance, svc config.ServiceConfig) {
 		if hooks.OnReplaced != nil {
 			hooks.OnReplaced(inst.Service, inst, replacement)
 		}
-		if isRetiring && s.onPrune != nil {
-			s.onPrune()
-		}
 
 		slog.Info("process: recovered instance", "service", inst.Service, "new_id", replacement.ID, "pid", replacement.Proc.PID(), "release", replacement.ReleaseID)
 		go s.monitorInstance(replacement, svc)
@@ -533,11 +492,7 @@ func (s *Supervisor) monitorInstance(inst *Instance, svc config.ServiceConfig) {
 
 // DrainAndStop 发送优雅停机信号、等待排空并回收实例资源。
 func (s *Supervisor) DrainAndStop(inst *Instance, timeout time.Duration) {
-	inst.Draining.Store(true)
-	inst.Retiring.Store(false)
-	s.mu.Lock()
-	s.draining[inst.ID] = inst
-	s.mu.Unlock()
+	s.MarkDraining(inst)
 
 	defer func() {
 		s.mu.Lock()
@@ -614,7 +569,7 @@ func (s *Supervisor) checkMemoryLimits() {
 		}
 		hooks := s.hooks[svcName]
 		for _, inst := range list {
-			if inst.Retiring.Load() || inst.Draining.Load() {
+			if inst.Draining.Load() {
 				continue
 			}
 			targets = append(targets, target{inst: inst, svc: svc, onRotate: hooks.OnRotate})
@@ -647,7 +602,7 @@ func (s *Supervisor) checkMemoryLimits() {
 	}
 }
 
-// RotateSimpleInstance 执行默认无代理实例的同版本零停机自轮转。
+// RotateSimpleInstance 执行默认无代理实例的优雅停旧再拉新同版本轮转。
 func (s *Supervisor) RotateSimpleInstance(oldInst *Instance, svc config.ServiceConfig) {
 	if s.shuttingDown.Load() || !s.IsInstanceActive(oldInst.Service, oldInst.ID) {
 		return
@@ -658,41 +613,22 @@ func (s *Supervisor) RotateSimpleInstance(oldInst *Instance, svc config.ServiceC
 		BinaryPath: oldInst.BinaryPath,
 	}
 
-	if svc.Mode == config.ModeSingleton && svc.ShouldWaitDrainBeforeStart() {
-		s.DrainAndStop(oldInst, svc.ShutdownTimeout.Std())
-		if s.shuttingDown.Load() {
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), svc.MinReady.Std()+15*time.Second)
-		nextInst, err := s.StartSimple(ctx, oldInst.Service, svc, res)
-		cancel()
-		if err != nil {
-			slog.Warn("process: rss rotation restart failed", "service", oldInst.Service, "error", err)
-			return
-		}
-		if !s.ReplaceActiveInstance(oldInst.Service, oldInst.ID, nextInst) {
-			s.StopDirect(nextInst, 3*time.Second)
-			return
-		}
-		s.AttachMonitor(nextInst, svc)
+	s.DrainAndStop(oldInst, svc.ShutdownTimeout.Std())
+	if s.shuttingDown.Load() {
 		return
 	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), svc.MinReady.Std()+15*time.Second)
 	nextInst, err := s.StartSimple(ctx, oldInst.Service, svc, res)
 	cancel()
 	if err != nil {
-		oldInst.Rotating.Store(false)
-		slog.Warn("process: rss rotation start failed", "service", oldInst.Service, "error", err)
+		slog.Warn("process: rss rotation restart failed", "service", oldInst.Service, "error", err)
 		return
 	}
-
 	if !s.ReplaceActiveInstance(oldInst.Service, oldInst.ID, nextInst) {
 		s.StopDirect(nextInst, 3*time.Second)
 		return
 	}
 	s.AttachMonitor(nextInst, svc)
-	s.StartDrainAsync(oldInst, svc.ShutdownTimeout.Std())
 }
 
 // ShutdownAll 优雅停止全部活跃及排空中的子进程实例并关闭日志文件。
@@ -734,14 +670,10 @@ func (s *Supervisor) SnapshotServices() map[string]ServiceStatus {
 			Listen: svc.Listen,
 		}
 		for _, inst := range s.active[name] {
-			state := "active"
-			if inst.Retiring.Load() {
-				state = "retiring"
-			}
-			st.Instances = append(st.Instances, buildInstanceStatus(inst, state))
+			st.Instances = append(st.Instances, buildInstanceStatus(inst, "active"))
 		}
 		for _, inst := range s.draining {
-			if inst.Service == name && !inst.Retiring.Load() {
+			if inst.Service == name {
 				st.Instances = append(st.Instances, buildInstanceStatus(inst, "draining"))
 			}
 		}

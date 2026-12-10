@@ -23,11 +23,10 @@ import (
 type Daemon struct {
 	cfg *config.Config
 
-	sup          *process.Supervisor
-	webMgr       *rollout.WebManager
-	workerMgr    *rollout.WorkerManager
-	singletonMgr *rollout.SingletonManager
-	scheduleMgr  *rollout.ScheduleManager
+	sup         *process.Supervisor
+	webMgr      *rollout.WebManager
+	workerMgr   *rollout.WorkerManager
+	scheduleMgr *rollout.ScheduleManager
 
 	mu        sync.Mutex
 	state     *State
@@ -46,7 +45,6 @@ func New(cfg *config.Config) *Daemon {
 	d.sup = process.NewSupervisor(cfg, d.pruneReleases)
 	d.webMgr = rollout.NewWebManager(cfg, d.sup, d.rotateForRSS)
 	d.workerMgr = rollout.NewWorkerManager(cfg, d.sup, d.rotateForRSS)
-	d.singletonMgr = rollout.NewSingletonManager(cfg, d.sup, d.rotateForRSS)
 	d.scheduleMgr = rollout.NewScheduleManager(cfg, d.sup, d.pruneReleases)
 	return d
 }
@@ -399,8 +397,6 @@ func (d *Daemon) rolloutModeGroup(ctx context.Context, mode string, names []stri
 		return d.webMgr.RolloutServices(ctx, names, res)
 	case config.ModeWorker:
 		return d.workerMgr.RolloutServices(ctx, names, res)
-	case config.ModeSingleton:
-		return d.singletonMgr.RolloutServices(ctx, names, res)
 	case config.ModeSchedule:
 		d.scheduleMgr.ActivateServices(names, res)
 		return nil

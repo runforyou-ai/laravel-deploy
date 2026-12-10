@@ -177,7 +177,7 @@ func (m *WebManager) RolloutServices(ctx context.Context, svcNames []string, res
 		if rt := routers[name]; rt != nil {
 			rt.Swap(backends)
 		}
-		oldList := m.sup.SwapActive(name, newList, res)
+		oldList := m.sup.SwapActive(name, newList)
 		timeout := m.cfg.Services[name].ShutdownTimeout.Std()
 		for _, oldInst := range oldList {
 			toDrain = append(toDrain, drainItem{inst: oldInst, timeout: timeout})

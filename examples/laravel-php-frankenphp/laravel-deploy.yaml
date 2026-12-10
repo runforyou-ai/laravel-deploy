@@ -22,7 +22,6 @@ rollout:
   - run: ["php-cli", "artisan", "migrate", "--force"]
   - mode: web
   - mode: worker
-  - mode: singleton
   - mode: schedule
 
 services:
@@ -50,9 +49,9 @@ services:
     nice: 5
 
   tg-bot:
-    mode: singleton
+    mode: worker
     command: ["php-cli", "artisan", "bot:run"]
-    wait_drain_before_start: true
+    replicas: 1
     min_ready: 2s
     shutdown_timeout: 30s
 

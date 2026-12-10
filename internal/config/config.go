@@ -22,10 +22,9 @@ import (
 )
 
 const (
-	ModeWeb       = "web"
-	ModeWorker    = "worker"
-	ModeSingleton = "singleton"
-	ModeSchedule  = "schedule"
+	ModeWeb      = "web"
+	ModeWorker   = "worker"
+	ModeSchedule = "schedule"
 
 	RuntimeGo   = "go"
 	RuntimeRust = "rust"
@@ -180,7 +179,6 @@ func (c *Config) EffectiveRollout() []RolloutStep {
 	return []RolloutStep{
 		{Mode: ModeWeb},
 		{Mode: ModeWorker},
-		{Mode: ModeSingleton},
 		{Mode: ModeSchedule},
 	}
 }
@@ -236,28 +234,27 @@ type GitSourceConfig struct {
 
 // ServiceConfig 定义单个托管进程或整分钟调度任务的配置。
 type ServiceConfig struct {
-	Mode                 string            `yaml:"mode"`
-	Executable           string            `yaml:"executable,omitempty"`
-	Command              []string          `yaml:"command,omitempty"`
-	RestartCommand       []string          `yaml:"restart_command,omitempty"`
-	Env                  map[string]string `yaml:"env,omitempty"`
-	Replicas             int               `yaml:"replicas,omitempty"`
-	Listen               string            `yaml:"listen,omitempty"`
-	PortEnv              string            `yaml:"port_env,omitempty"`
-	HostEnv              string            `yaml:"host_env,omitempty"`
-	HealthPath           string            `yaml:"health_path,omitempty"`
-	HealthTimeout        Duration          `yaml:"health_timeout,omitempty"`
-	HealthInterval       Duration          `yaml:"health_interval,omitempty"`
-	Streaming            *bool             `yaml:"streaming,omitempty"`
-	MinReady             Duration          `yaml:"min_ready,omitempty"`
-	WaitDrainBeforeStart *bool             `yaml:"wait_drain_before_start,omitempty"`
-	ShutdownTimeout      Duration          `yaml:"shutdown_timeout,omitempty"`
-	MemoryLimit          ByteSize          `yaml:"memory_limit,omitempty"`
-	MaxMemoryRestart     ByteSize          `yaml:"max_memory_restart,omitempty"`
-	CPUCores             float64           `yaml:"cpu_cores,omitempty"`
-	Nice                 int               `yaml:"nice,omitempty"`
-	OOMScoreAdj          *int              `yaml:"oom_score_adj,omitempty"`
-	LogFile              string            `yaml:"log_file,omitempty"`
+	Mode             string            `yaml:"mode"`
+	Executable       string            `yaml:"executable,omitempty"`
+	Command          []string          `yaml:"command,omitempty"`
+	RestartCommand   []string          `yaml:"restart_command,omitempty"`
+	Env              map[string]string `yaml:"env,omitempty"`
+	Replicas         int               `yaml:"replicas,omitempty"`
+	Listen           string            `yaml:"listen,omitempty"`
+	PortEnv          string            `yaml:"port_env,omitempty"`
+	HostEnv          string            `yaml:"host_env,omitempty"`
+	HealthPath       string            `yaml:"health_path,omitempty"`
+	HealthTimeout    Duration          `yaml:"health_timeout,omitempty"`
+	HealthInterval   Duration          `yaml:"health_interval,omitempty"`
+	Streaming        *bool             `yaml:"streaming,omitempty"`
+	MinReady         Duration          `yaml:"min_ready,omitempty"`
+	ShutdownTimeout  Duration          `yaml:"shutdown_timeout,omitempty"`
+	MemoryLimit      ByteSize          `yaml:"memory_limit,omitempty"`
+	MaxMemoryRestart ByteSize          `yaml:"max_memory_restart,omitempty"`
+	CPUCores         float64           `yaml:"cpu_cores,omitempty"`
+	Nice             int               `yaml:"nice,omitempty"`
+	OOMScoreAdj      *int              `yaml:"oom_score_adj,omitempty"`
+	LogFile          string            `yaml:"log_file,omitempty"`
 }
 
 // IsStreaming 返回 web 服务是否启用流式立即刷出。
@@ -266,14 +263,6 @@ func (s ServiceConfig) IsStreaming() bool {
 		return true
 	}
 	return *s.Streaming
-}
-
-// ShouldWaitDrainBeforeStart 返回 singleton 服务是否在启动新进程前等待旧进程退出。
-func (s ServiceConfig) ShouldWaitDrainBeforeStart() bool {
-	if s.WaitDrainBeforeStart == nil {
-		return true
-	}
-	return *s.WaitDrainBeforeStart
 }
 
 // TargetOOMScoreAdj 返回子进程的 Linux oom_score_adj 配置值。
@@ -335,18 +324,17 @@ type ResolvedHost struct {
 
 // ServiceOverride 定义按目标环境或单机节点覆盖的服务字段。
 type ServiceOverride struct {
-	Executable           *string           `yaml:"executable,omitempty"`
-	Command              []string          `yaml:"command,omitempty"`
-	RestartCommand       []string          `yaml:"restart_command,omitempty"`
-	Replicas             *int              `yaml:"replicas,omitempty"`
-	Listen               *string           `yaml:"listen,omitempty"`
-	ShutdownTimeout      *Duration         `yaml:"shutdown_timeout,omitempty"`
-	MemoryLimit          *ByteSize         `yaml:"memory_limit,omitempty"`
-	MaxMemoryRestart     *ByteSize         `yaml:"max_memory_restart,omitempty"`
-	CPUCores             *float64          `yaml:"cpu_cores,omitempty"`
-	Streaming            *bool             `yaml:"streaming,omitempty"`
-	WaitDrainBeforeStart *bool             `yaml:"wait_drain_before_start,omitempty"`
-	Env                  map[string]string `yaml:"env,omitempty"`
+	Executable       *string           `yaml:"executable,omitempty"`
+	Command          []string          `yaml:"command,omitempty"`
+	RestartCommand   []string          `yaml:"restart_command,omitempty"`
+	Replicas         *int              `yaml:"replicas,omitempty"`
+	Listen           *string           `yaml:"listen,omitempty"`
+	ShutdownTimeout  *Duration         `yaml:"shutdown_timeout,omitempty"`
+	MemoryLimit      *ByteSize         `yaml:"memory_limit,omitempty"`
+	MaxMemoryRestart *ByteSize         `yaml:"max_memory_restart,omitempty"`
+	CPUCores         *float64          `yaml:"cpu_cores,omitempty"`
+	Streaming        *bool             `yaml:"streaming,omitempty"`
+	Env              map[string]string `yaml:"env,omitempty"`
 }
 
 // Load 读取并校验指定路径的 laravel-deploy.yaml。
@@ -549,8 +537,8 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 			continue
 		}
 		mode := c.Services[svcName].Mode
-		if mode == ModeSingleton || mode == ModeSchedule {
-			slog.Warn("config: singleton or schedule service enabled on multiple hosts, ensure distributed lock is configured",
+		if mode == ModeSchedule {
+			slog.Warn("config: schedule service enabled on multiple hosts, ensure distributed lock is configured",
 				"service", svcName, "mode", mode, "hosts", count)
 		}
 	}
@@ -687,10 +675,6 @@ func applyOverrides(services map[string]ServiceConfig, overrides map[string]Serv
 			v := *ov.Streaming
 			svc.Streaming = &v
 		}
-		if ov.WaitDrainBeforeStart != nil {
-			v := *ov.WaitDrainBeforeStart
-			svc.WaitDrainBeforeStart = &v
-		}
 		if len(ov.Env) > 0 {
 			if svc.Env == nil {
 				svc.Env = make(map[string]string, len(ov.Env))
@@ -782,7 +766,7 @@ func (c *Config) applyDefaults() {
 				svc.HealthInterval = Duration(200 * time.Millisecond)
 			}
 		}
-		if (svc.Mode == ModeWorker || svc.Mode == ModeSingleton) && svc.MinReady == 0 {
+		if svc.Mode == ModeWorker && svc.MinReady == 0 {
 			svc.MinReady = Duration(2 * time.Second)
 		}
 		c.Services[name] = svc
@@ -865,10 +849,6 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("service %q health_timeout and health_interval must be positive", name)
 			}
 		case ModeWorker:
-		case ModeSingleton:
-			if svc.Replicas != 1 {
-				return fmt.Errorf("service %q (singleton) must have replicas = 1, got %d", name, svc.Replicas)
-			}
 		case ModeSchedule:
 			if svc.Replicas != 1 {
 				return fmt.Errorf("service %q (schedule) must have replicas = 1, got %d", name, svc.Replicas)
@@ -959,7 +939,7 @@ func (c *Config) validateRollout() error {
 			continue
 		}
 		switch step.Mode {
-		case ModeWeb, ModeWorker, ModeSingleton, ModeSchedule:
+		case ModeWeb, ModeWorker, ModeSchedule:
 		default:
 			return fmt.Errorf("rollout[%d] has unsupported mode %q", i, step.Mode)
 		}

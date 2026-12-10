@@ -78,8 +78,8 @@ func main() {
 		runServe(os.Args[1:])
 	case "queue:work":
 		runQueueWork(os.Args[1:])
-	case "singleton":
-		runSingleton()
+	case "resident":
+		runResident()
 	default:
 		os.Exit(2)
 	}
@@ -239,11 +239,11 @@ func runQueueWork(args []string) {
 	}
 }
 
-func runSingleton() {
+func runResident() {
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 
-	logPath := os.Getenv("SINGLETON_LOG")
+	logPath := os.Getenv("RESIDENT_LOG")
 	appendLine(logPath, fmt.Sprintf("START %s %d", ver, os.Getpid()))
 	<-sigCh
 	time.Sleep(200 * time.Millisecond)
@@ -335,7 +335,7 @@ func TestDaemonEndToEndGoCustomRolloutAndZeroDowntime(t *testing.T) {
 	currentLink := filepath.Join(rootDir, "current")
 	migrateMarker := filepath.Join(rootDir, "migrate.log")
 	workerLog := filepath.Join(rootDir, "worker.log")
-	singletonLog := filepath.Join(rootDir, "singleton.log")
+	residentLog := filepath.Join(rootDir, "resident.log")
 
 	if err := os.WriteFile(envPath, []byte("CUSTOM_SECRET=prod-secret-42\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -361,7 +361,7 @@ func TestDaemonEndToEndGoCustomRolloutAndZeroDowntime(t *testing.T) {
 			{Run: []string{"migrate"}},
 			{Mode: config.ModeWeb},
 			{Service: "worker"},
-			{Mode: config.ModeSingleton},
+			{Service: "bot"},
 		},
 		Services: map[string]config.ServiceConfig{
 			"web": {
@@ -392,13 +392,13 @@ func TestDaemonEndToEndGoCustomRolloutAndZeroDowntime(t *testing.T) {
 				},
 			},
 			"bot": {
-				Mode:            config.ModeSingleton,
-				Command:         []string{"singleton"},
+				Mode:            config.ModeWorker,
+				Command:         []string{"resident"},
 				Replicas:        1,
 				MinReady:        config.Duration(200 * time.Millisecond),
 				ShutdownTimeout: config.Duration(5 * time.Second),
 				Env: map[string]string{
-					"SINGLETON_LOG": singletonLog,
+					"RESIDENT_LOG": residentLog,
 				},
 			},
 		},
@@ -529,15 +529,15 @@ func TestDaemonEndToEndGoCustomRolloutAndZeroDowntime(t *testing.T) {
 		t.Fatalf("bad deploy mutated current release: %s", stAfterBad.CurrentReleaseID)
 	}
 
-	// 验证 singleton 严格互斥。
-	waitForContent(t, singletonLog, "START v2 ", 3*time.Second)
-	sLogBytes, err := os.ReadFile(singletonLog)
+	// 验证独立常驻进程严格按先优雅停旧再拉新顺序执行。
+	waitForContent(t, residentLog, "START v2 ", 3*time.Second)
+	sLogBytes, err := os.ReadFile(residentLog)
 	if err != nil {
 		t.Fatal(err)
 	}
 	sLines := strings.Split(strings.TrimSpace(string(sLogBytes)), "\n")
 	if len(sLines) < 3 || !strings.HasPrefix(sLines[0], "START v1 ") || !strings.HasPrefix(sLines[1], "STOP v1 ") || !strings.HasPrefix(sLines[2], "START v2 ") {
-		t.Fatalf("singleton did not enforce strict stop-before-start order:\n%s", string(sLogBytes))
+		t.Fatalf("worker resident did not enforce stop-before-start order:\n%s", string(sLogBytes))
 	}
 
 	// 验证崩溃自愈。
@@ -687,38 +687,35 @@ func TestDaemonParallelWorkersAndQueueRestartCommand(t *testing.T) {
 		t.Fatalf("expected deduplicated QUEUE_RESTART v2 once, got %d:\n%s", cnt, orderBytes)
 	}
 
-	// 等待全部 5 个槽位由 v1 退场并由 Supervisor 补齐为 v2。
-	deadline := time.Now().Add(6 * time.Second)
-	allV2 := false
-	for time.Now().Before(deadline) {
-		st2, err := client.Status(ctx)
-		if err == nil {
-			v2Count := 0
-			for _, inst := range st2.Services["queue-high"].Instances {
-				if inst.ReleaseID == "w222222-"+strings.SplitN(inst.ReleaseID, "-", 2)[1] && strings.HasPrefix(inst.ReleaseID, "w222222-") && inst.State == "active" {
-					v2Count++
-				}
-			}
-			for _, inst := range st2.Services["queue-default"].Instances {
-				if strings.HasPrefix(inst.ReleaseID, "w222222-") && inst.State == "active" {
-					v2Count++
-				}
-			}
-			if v2Count == 5 && st2.DrainingCount == 0 {
-				allV2 = true
-				break
-			}
-		}
-		time.Sleep(50 * time.Millisecond)
+	// Reload 返回时 5 个 v1 实例应已全部优雅退出并被 5 个活跃 v2 实例接替。
+	st2, err := client.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !allV2 {
-		stLast, _ := client.Status(ctx)
-		t.Fatalf("workers did not finish retiring & respawning v2 in time: %+v", stLast.Services)
+	v2Count := 0
+	for _, inst := range st2.Services["queue-high"].Instances {
+		if strings.HasPrefix(inst.ReleaseID, "w222222-") && inst.State == "active" {
+			v2Count++
+		}
+	}
+	for _, inst := range st2.Services["queue-default"].Instances {
+		if strings.HasPrefix(inst.ReleaseID, "w222222-") && inst.State == "active" {
+			v2Count++
+		}
+	}
+	if v2Count != 5 || st2.DrainingCount != 0 {
+		t.Fatalf("expected 5 active v2 workers with draining=0 immediately after Reload, got v2=%d draining=%d services=%+v", v2Count, st2.DrainingCount, st2.Services)
 	}
 
-	rawWorkerLog, _ := os.ReadFile(workerLog)
-	if !strings.Contains(string(rawWorkerLog), "RETIRED v1 ") || !strings.Contains(string(rawWorkerLog), "START v2 ") {
-		t.Fatalf("expected RETIRED v1 and START v2 in worker log:\n%s", rawWorkerLog)
+	rawWorkerLogBytes, err := os.ReadFile(workerLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawWorkerLog := string(rawWorkerLogBytes)
+	lastRetired := strings.LastIndex(rawWorkerLog, "RETIRED v1 ")
+	firstNewStart := strings.Index(rawWorkerLog, "START v2 ")
+	if lastRetired < 0 || firstNewStart < 0 || lastRetired > firstNewStart {
+		t.Fatalf("expected all RETIRED v1 before START v2:\n%s", rawWorkerLog)
 	}
 
 	cancel()

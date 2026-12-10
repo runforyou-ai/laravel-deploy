@@ -112,8 +112,8 @@ services:
 	if !phpCfg.ShouldSymlinkEnv() {
 		t.Fatal("expected php runtime symlink_env default true")
 	}
-	if len(phpCfg.EffectiveRollout()) != 4 {
-		t.Fatalf("expected default 4-mode rollout, got %+v", phpCfg.EffectiveRollout())
+	if len(phpCfg.EffectiveRollout()) != 3 {
+		t.Fatalf("expected default 3-mode rollout, got %+v", phpCfg.EffectiveRollout())
 	}
 
 	rustYAML := `app: rust-api
@@ -262,6 +262,10 @@ func TestValidationErrors(t *testing.T) {
 		{
 			name: "generic runtime removed",
 			yaml: "app: demo\nruntime: generic\nservices:\n  web:\n    mode: web\n    listen: 127.0.0.1:8080\n",
+		},
+		{
+			name: "singleton mode removed",
+			yaml: "app: demo\nservices:\n  bot:\n    mode: singleton\n    command: [\"bot:run\"]\n",
 		},
 		{
 			name: "git missing url",
