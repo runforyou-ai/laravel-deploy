@@ -280,7 +280,7 @@ laravel-deploy deploy --all
 
 守护进程按 `memory_check_interval`（默认 `10s`）统计各个服务进程组（包含 FrankenPHP 多进程等子进程树）的 RSS 总占用。当连续两次采样超过 `max_memory_restart` 软阈值时，触发自动零停机自轮转释放内存。
 
-在进程树层面，由 `init` 或首次 `deploy` 生成的 `systemd` unit 默认开启 `Type=notify` 启动上报、`WatchdogSec=30s` 看门狗保活与 `Delegate=yes` cgroup 委派权限，子进程输出同时通过滚动日志文件进行切分与 gzip 归档。
+在进程树层面，由 `init` 或首次 `deploy` 生成的 `systemd` unit 默认开启 `Type=notify` 启动上报、`WatchdogSec=30s` 看门狗保活与 `Delegate=yes` cgroup 委派权限，子进程输出同时通过滚动日志文件进行切分与 gzip 归档。托管子进程输出单行 JSON 对象日志时原样透传，其余文本日志行附加 `[service/release]` 前缀。
 
 
 ## 日常运维命令
@@ -305,7 +305,7 @@ laravel-deploy restart [-t prod] [--host web-1]
 本机自升级、打包、单机托管与辅助工具：
 
 ```shell
-laravel-deploy upgrade [--version v0.5.0] [--force]
+laravel-deploy upgrade [--version v0.5.1] [--force]
 laravel-deploy pack [-c laravel-deploy.yaml] [-o app.pkg]
 laravel-deploy serve [-c laravel-deploy.yaml]
 laravel-deploy render [-t prod]

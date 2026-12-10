@@ -2,6 +2,7 @@ package process
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -17,7 +18,7 @@ const (
 	rotatingLogMaxDays = 14
 )
 
-// LogManager 管理各服务的前缀日志输出与基于 lumberjack 的滚动写入句柄。
+// LogManager 管理各服务日志输出与基于 lumberjack 的滚动写入句柄；单行 JSON 对象日志原样透传，其余文本行附加 [service/release] 前缀。
 type LogManager struct {
 	dataDir string
 
@@ -33,7 +34,7 @@ func NewLogManager(dataDir string) *LogManager {
 	}
 }
 
-// Targets 返回带 [service/release] 前缀的标准输出、标准错误 writer 与刷盘回调。
+// Targets 返回托管子进程的标准输出、标准错误 writer 与刷盘回调。
 func (m *LogManager) Targets(svcName, logFile, releaseID string) (io.Writer, io.Writer, func(), error) {
 	prefix := fmt.Sprintf("[%s/%s] ", svcName, releaseID)
 	if logFile == "" {
@@ -113,8 +114,10 @@ func (w *prefixedLineWriter) Write(p []byte) (int, error) {
 			break
 		}
 		line := data[:idx+1]
-		if _, err := w.dst.Write(w.prefix); err != nil {
-			return len(p), err
+		if !isJSONObjectLine(line) {
+			if _, err := w.dst.Write(w.prefix); err != nil {
+				return len(p), err
+			}
 		}
 		if _, err := w.dst.Write(line); err != nil {
 			return len(p), err
@@ -130,8 +133,16 @@ func (w *prefixedLineWriter) Flush() {
 	if w.buf.Len() == 0 {
 		return
 	}
-	_, _ = w.dst.Write(w.prefix)
-	_, _ = w.dst.Write(w.buf.Bytes())
+	line := w.buf.Bytes()
+	if !isJSONObjectLine(line) {
+		_, _ = w.dst.Write(w.prefix)
+	}
+	_, _ = w.dst.Write(line)
 	_, _ = w.dst.Write([]byte{'\n'})
 	w.buf.Reset()
+}
+
+func isJSONObjectLine(line []byte) bool {
+	trimmed := bytes.TrimSpace(line)
+	return len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && json.Valid(trimmed)
 }

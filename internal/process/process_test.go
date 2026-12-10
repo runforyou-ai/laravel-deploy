@@ -274,3 +274,34 @@ func TestStartOSProcessGroupRSSAndBuildChildEnv(t *testing.T) {
 		t.Fatalf("unexpected go env:\n%s", joinedGo)
 	}
 }
+
+func TestPrefixedLineWriterJSONPassThrough(t *testing.T) {
+	var out bytes.Buffer
+	w := newPrefixedLineWriter("[web/rel-1] ", &out)
+
+	jsonLine1 := `{"level":"info","message":"ok","trace_id":"abc"}`
+	jsonLine2 := `{"level":"warning","message":"flushed"}`
+	malformed := `{not-json}`
+
+	if _, err := w.Write([]byte(jsonLine1[:15])); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte(jsonLine1[15:] + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("plain log line\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte(malformed + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte(jsonLine2)); err != nil {
+		t.Fatal(err)
+	}
+	w.Flush()
+
+	want := jsonLine1 + "\n[web/rel-1] plain log line\n[web/rel-1] " + malformed + "\n" + jsonLine2 + "\n"
+	if out.String() != want {
+		t.Fatalf("unexpected prefixedLineWriter output:\ngot:\n%s\nwant:\n%s", out.String(), want)
+	}
+}
