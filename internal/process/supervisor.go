@@ -347,14 +347,7 @@ func (s *Supervisor) StopDirect(inst *Instance, timeout time.Duration) {
 // WaitDrained 等待已收到停机信号（如 queue:restart）的旧实例自行退出，超时后强制停止并回收资源。
 func (s *Supervisor) WaitDrained(inst *Instance, timeout time.Duration) {
 	s.MarkDraining(inst)
-	defer func() {
-		s.mu.Lock()
-		delete(s.draining, inst.ID)
-		s.mu.Unlock()
-		if s.onPrune != nil {
-			s.onPrune()
-		}
-	}()
+	defer s.untrackDraining(inst)
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -362,31 +355,36 @@ func (s *Supervisor) WaitDrained(inst *Instance, timeout time.Duration) {
 	select {
 	case <-inst.DoneCh:
 	case <-s.stopCh:
-		_ = inst.Proc.GracefulStop()
-		grace := time.NewTimer(5 * time.Second)
-		select {
-		case <-inst.DoneCh:
-			grace.Stop()
-		case <-grace.C:
-			_ = inst.Proc.ForceKill()
-			<-inst.DoneCh
-		}
+		s.stopWithGrace(inst, 5*time.Second)
 	case <-timer.C:
 		slog.Warn("process: worker drain timed out, sending stop signal",
 			"service", inst.Service, "id", inst.ID, "pid", inst.Proc.PID(), "timeout", timeout)
-		_ = inst.Proc.GracefulStop()
-		grace := time.NewTimer(5 * time.Second)
-		select {
-		case <-inst.DoneCh:
-			grace.Stop()
-		case <-grace.C:
-			_ = inst.Proc.ForceKill()
-			<-inst.DoneCh
-		}
+		s.stopWithGrace(inst, 5*time.Second)
 	}
 
 	_ = inst.Proc.Close()
 	slog.Info("process: old instance exited cleanly", "service", inst.Service, "id", inst.ID, "pid", inst.Proc.PID())
+}
+
+func (s *Supervisor) untrackDraining(inst *Instance) {
+	s.mu.Lock()
+	delete(s.draining, inst.ID)
+	s.mu.Unlock()
+	if s.onPrune != nil {
+		s.onPrune()
+	}
+}
+
+func (s *Supervisor) stopWithGrace(inst *Instance, grace time.Duration) {
+	_ = inst.Proc.GracefulStop()
+	t := time.NewTimer(grace)
+	defer t.Stop()
+	select {
+	case <-inst.DoneCh:
+	case <-t.C:
+		_ = inst.Proc.ForceKill()
+		<-inst.DoneCh
+	}
 }
 
 // AttachMonitor 启动对受管实例退出的持续监控（涵盖正常退出重拉与崩溃指数退避自愈）。
@@ -497,15 +495,7 @@ func (s *Supervisor) monitorInstance(inst *Instance, svc config.ServiceConfig) {
 // DrainAndStop 发送优雅停机信号、等待排空并回收实例资源。
 func (s *Supervisor) DrainAndStop(inst *Instance, timeout time.Duration) {
 	s.MarkDraining(inst)
-
-	defer func() {
-		s.mu.Lock()
-		delete(s.draining, inst.ID)
-		s.mu.Unlock()
-		if s.onPrune != nil {
-			s.onPrune()
-		}
-	}()
+	defer s.untrackDraining(inst)
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

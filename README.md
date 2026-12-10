@@ -5,7 +5,8 @@
 ## 模块分层
 
 ```text
-cmd/laravel-deploy/      # 薄 CLI 入口（参数解析与分发）
+main.go                  # 根入口，调用 cmd.Execute()
+cmd/                     # Cobra CLI 命令层（root.go 分组/全局参数与一命令一文件子命令）
   internal/config/       # 配置解析（YAML 强校验、go/rust/php 预设、rollout 编排、多机拓扑与按节点裁剪）
   internal/project/      # 本地项目封装（本地构建 build.command、单文件 .pkg 打包与元数据）
   internal/process/      # 宿主机版本目录、跨平台子进程与通用监管（解压/Git 镜像构建/软链/环境变量/崩溃自愈/RSS/cgroup）
@@ -40,7 +41,7 @@ cmd/laravel-deploy/      # 薄 CLI 入口（参数解析与分发）
 3. 初始化远程服务器（创建目录、安装 `laravel-deploy`、按节点裁剪并启用 `systemd` unit；PHP 场景需预先在服务器安装好 `frankenphp` 与 `composer`）：
 
 ```shell
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/laravel-deploy-linux github.com/runforyou-ai/laravel-deploy/cmd/laravel-deploy
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/laravel-deploy-linux .
 laravel-deploy init -t prod --deploy-bin /tmp/laravel-deploy-linux
 ```
 

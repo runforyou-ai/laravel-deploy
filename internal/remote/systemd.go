@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -104,7 +105,7 @@ func (d *Deployer) installRemoteUnit(ctx context.Context, cfg *config.Config) er
 
 func (d *Deployer) isRemoteServiceActive(ctx context.Context, target config.TargetConfig, app string) bool {
 	cmd := fmt.Sprintf("%s systemctl is-active --quiet %s", sudoPrefix(target), ShellQuote(app+".service"))
-	return d.Runner.RunSSH(ctx, target, cmd, ioDiscard{}, ioDiscard{}) == nil
+	return d.Runner.RunSSH(ctx, target, cmd, io.Discard, io.Discard) == nil
 }
 
 func (d *Deployer) startRemoteService(ctx context.Context, target config.TargetConfig, app string) error {

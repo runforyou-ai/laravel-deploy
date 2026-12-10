@@ -266,22 +266,6 @@ func (rt *Router) Swap(next []*Backend) []*Backend {
 	return old
 }
 
-// Replace 将指定 ID 的后端原子替换为 next；若未找到 oldID，返回 nil。
-func (rt *Router) Replace(oldID string, next *Backend) *Backend {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-
-	for i, b := range rt.backends {
-		if b.ID == oldID {
-			updated := slices.Clone(rt.backends)
-			updated[i] = next
-			rt.backends = updated
-			return b
-		}
-	}
-	return nil
-}
-
 // Remove 从活跃列表中移除指定 ID 的后端并返回被移除实例。
 func (rt *Router) Remove(id string) *Backend {
 	rt.mu.Lock()
@@ -297,13 +281,6 @@ func (rt *Router) Remove(id string) *Backend {
 		}
 	}
 	return nil
-}
-
-// Snapshot 返回当前活跃后端的浅拷贝快照。
-func (rt *Router) Snapshot() []*Backend {
-	rt.mu.RLock()
-	defer rt.mu.RUnlock()
-	return slices.Clone(rt.backends)
 }
 
 // Server 封装绑定固定监听地址的前端 HTTP 服务器。

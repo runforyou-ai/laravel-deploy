@@ -4,9 +4,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
-	"path/filepath"
-	"runtime"
 )
 
 // StartOptions 定义跨平台启动受管子进程的参数。
@@ -45,16 +42,4 @@ func AllocateLoopbackPort() (int, error) {
 		return 0, err
 	}
 	return port, nil
-}
-
-// DefaultDataDir 返回应用在本机默认的数据目录。
-func DefaultDataDir(app string) string {
-	if runtime.GOOS == "windows" {
-		base := os.Getenv("ProgramData")
-		if base == "" {
-			base = `C:\ProgramData`
-		}
-		return filepath.Join(base, "laravel-deploy", app)
-	}
-	return filepath.Join("/var/lib/laravel-deploy", app)
 }

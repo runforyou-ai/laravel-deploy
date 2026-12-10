@@ -302,17 +302,37 @@ func Pack(opts PackOptions) (PackageMeta, error) {
 		}
 	}()
 
+	if err := writePackageArchive(tmpPath, meta, entries); err != nil {
+		return PackageMeta{}, err
+	}
+	if err := os.Rename(tmpPath, opts.OutputPath); err != nil {
+		return PackageMeta{}, fmt.Errorf("project: rename package to %s: %w", opts.OutputPath, err)
+	}
+	cleanupTmp = false
+	return meta, nil
+}
+
+func writePackageArchive(tmpPath string, meta PackageMeta, entries []packEntry) (retErr error) {
 	outFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
-		return PackageMeta{}, fmt.Errorf("project: create temp package %s: %w", tmpPath, err)
+		return fmt.Errorf("project: create temp package %s: %w", tmpPath, err)
 	}
+	defer func() {
+		if retErr != nil {
+			_ = outFile.Close()
+		}
+	}()
 
 	zw := zip.NewWriter(outFile)
+	defer func() {
+		if retErr != nil {
+			_ = zw.Close()
+		}
+	}()
+
 	metaBytes, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
-		_ = zw.Close()
-		_ = outFile.Close()
-		return PackageMeta{}, err
+		return err
 	}
 	metaHeader := &zip.FileHeader{
 		Name:     MetaFileName,
@@ -322,14 +342,10 @@ func Pack(opts PackOptions) (PackageMeta, error) {
 	metaHeader.SetMode(0o644)
 	mw, err := zw.CreateHeader(metaHeader)
 	if err != nil {
-		_ = zw.Close()
-		_ = outFile.Close()
-		return PackageMeta{}, err
+		return err
 	}
 	if _, err := mw.Write(metaBytes); err != nil {
-		_ = zw.Close()
-		_ = outFile.Close()
-		return PackageMeta{}, err
+		return err
 	}
 
 	for _, entry := range entries {
@@ -341,42 +357,33 @@ func Pack(opts PackOptions) (PackageMeta, error) {
 		hdr.SetMode(entry.mode)
 		ew, err := zw.CreateHeader(hdr)
 		if err != nil {
-			_ = zw.Close()
-			_ = outFile.Close()
-			return PackageMeta{}, err
+			return err
 		}
-		src, err := os.Open(entry.diskPath)
-		if err != nil {
-			_ = zw.Close()
-			_ = outFile.Close()
-			return PackageMeta{}, err
-		}
-		_, copyErr := io.Copy(ew, src)
-		closeErr := src.Close()
-		if copyErr != nil {
-			_ = zw.Close()
-			_ = outFile.Close()
-			return PackageMeta{}, copyErr
-		}
-		if closeErr != nil {
-			_ = zw.Close()
-			_ = outFile.Close()
-			return PackageMeta{}, closeErr
+		if err := copyFileToWriter(ew, entry.diskPath); err != nil {
+			return err
 		}
 	}
 
 	if err := zw.Close(); err != nil {
-		_ = outFile.Close()
-		return PackageMeta{}, fmt.Errorf("project: finalize zip: %w", err)
+		return fmt.Errorf("project: finalize zip: %w", err)
 	}
 	if err := outFile.Close(); err != nil {
-		return PackageMeta{}, fmt.Errorf("project: close temp package: %w", err)
+		return fmt.Errorf("project: close temp package: %w", err)
 	}
-	if err := os.Rename(tmpPath, opts.OutputPath); err != nil {
-		return PackageMeta{}, fmt.Errorf("project: rename package to %s: %w", opts.OutputPath, err)
+	return nil
+}
+
+func copyFileToWriter(dst io.Writer, srcPath string) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
 	}
-	cleanupTmp = false
-	return meta, nil
+	_, copyErr := io.Copy(dst, src)
+	closeErr := src.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
 }
 
 // ReadMeta 读取应用包中的 meta.json 并校验关键字段。

@@ -1,4 +1,4 @@
-package main
+package cmd
 
 import (
 	"bytes"
@@ -10,7 +10,7 @@ import (
 
 func TestCobraCLIHelpVersionRenderMixedFlagsAndErrors(t *testing.T) {
 	var out, errBuf bytes.Buffer
-	if code := run([]string{"help"}, &out, &errBuf); code != 0 {
+	if code := ExecuteArgs([]string{"help"}, &out, &errBuf); code != 0 {
 		t.Fatalf("help exit code = %d, err = %s", code, errBuf.String())
 	}
 	for _, want := range []string{"核心命令:", "远程部署与运维:", "completion", "restart"} {
@@ -21,7 +21,7 @@ func TestCobraCLIHelpVersionRenderMixedFlagsAndErrors(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"--version"}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "laravel-deploy "+version) {
+	if code := ExecuteArgs([]string{"--version"}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "laravel-deploy "+version) {
 		t.Fatalf("version failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 
@@ -80,7 +80,7 @@ hosts:
 
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"render", "--config", cfgPath, "--target", "prod"}, &out, &errBuf); code != 0 {
+	if code := ExecuteArgs([]string{"render", "--config", cfgPath, "--target", "prod"}, &out, &errBuf); code != 0 {
 		t.Fatalf("render failed: code=%d err=%s", code, errBuf.String())
 	}
 	rendered := out.String()
@@ -92,54 +92,51 @@ hosts:
 
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"run", "-c", cfgPath}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "migrate") {
+	if code := ExecuteArgs([]string{"run", "-c", cfgPath}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "migrate") {
 		t.Fatalf("run list failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 
 	// 验证 shell 任务缺少 -t 时提示需要目标参数。
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"run", "remote-df", "-c", cfgPath}, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "需要通过 -t/--target") {
+	if code := ExecuteArgs([]string{"run", "remote-df", "-c", cfgPath}, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "需要通过 -t/--target") {
 		t.Fatalf("expected missing target error for shell task, got code=%d err=%q", code, errBuf.String())
 	}
 
 	// 验证后置 -t 参数正确传递至目标配置加载逻辑。
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"run", "remote-df", "-c", cfgPath, "-t", "missing-target"}, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "missing-target") {
+	if code := ExecuteArgs([]string{"run", "remote-df", "-c", cfgPath, "-t", "missing-target"}, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "missing-target") {
 		t.Fatalf("expected pflag to parse trailing -t missing-target, got code=%d err=%q", code, errBuf.String())
 	}
 
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"restart", "-c", cfgPath}, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "target") {
+	if code := ExecuteArgs([]string{"restart", "-c", cfgPath}, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "target") {
 		t.Fatalf("expected restart without -t to fail required target validation, got code=%d err=%q", code, errBuf.String())
 	}
 
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"unknown-cmd"}, &out, &errBuf); code == 0 {
+	if code := ExecuteArgs([]string{"unknown-cmd"}, &out, &errBuf); code == 0 {
 		t.Fatalf("expected non-zero exit code for unknown command, got %d", code)
 	}
 
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"exec", "-c", cfgPath}, &out, &errBuf); code == 0 {
+	if code := ExecuteArgs([]string{"exec", "-c", cfgPath}, &out, &errBuf); code == 0 {
 		t.Fatalf("expected non-zero exit code for empty exec args, got %d", code)
 	}
 
-	// 验证 exec 对子进程退出码的透传。
 	out.Reset()
 	errBuf.Reset()
-	execCode := run([]string{"exec", "-c", filepath.Join(dir, "missing.yaml"), "--", "migrate"}, &out, &errBuf)
-	if execCode != 1 {
+	if execCode := ExecuteArgs([]string{"exec", "-c", filepath.Join(dir, "missing.yaml"), "--", "migrate"}, &out, &errBuf); execCode != 1 {
 		t.Fatalf("expected exec config load error exit code 1, got %d", execCode)
 	}
 
-	// 验证 completion 脚本生成。
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"completion", "zsh"}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "laravel-deploy") {
+	if code := ExecuteArgs([]string{"completion", "zsh"}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "laravel-deploy") {
 		t.Fatalf("completion zsh failed: code=%d err=%q", code, errBuf.String())
 	}
 }

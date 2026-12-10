@@ -91,41 +91,8 @@ func Extract(pkgPath, releasesDir string) (ReleaseResult, error) {
 		return ReleaseResult{}, fmt.Errorf("process: create staging dir %s: %w", tmpDir, err)
 	}
 
-	for _, f := range zr.File {
-		if f.Name == project.MetaFileName {
-			continue
-		}
-		if !strings.HasPrefix(f.Name, project.FilesPrefix) {
-			return ReleaseResult{}, fmt.Errorf("process: unexpected archive entry %q", f.Name)
-		}
-		rel := strings.TrimPrefix(f.Name, project.FilesPrefix)
-		if rel == "" && f.FileInfo().IsDir() {
-			continue
-		}
-		if err := project.ValidateRelPath(rel); err != nil {
-			return ReleaseResult{}, fmt.Errorf("process: unsafe entry %q: %w", f.Name, err)
-		}
-		target := filepath.Join(tmpDir, filepath.FromSlash(rel))
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return ReleaseResult{}, err
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return ReleaseResult{}, err
-		}
-
-		mode := f.Mode().Perm()
-		if mode == 0 {
-			mode = 0o644
-		}
-		if meta.Binary != "" && rel == meta.Binary {
-			mode = 0o755
-		}
-		if err := extractZipFile(f, target, mode); err != nil {
-			return ReleaseResult{}, err
-		}
+	if err := extractZipEntries(&zr.Reader, tmpDir, project.FilesPrefix, meta.Binary); err != nil {
+		return ReleaseResult{}, err
 	}
 
 	if err := writeReleaseMarkers(tmpDir, meta); err != nil {
@@ -447,35 +414,44 @@ func extractRawZip(zipPath, destDir string) error {
 		return err
 	}
 	defer zr.Close()
+	return extractZipEntries(&zr.Reader, destDir, "", "")
+}
 
+func extractZipEntries(zr *zip.Reader, destDir, stripPrefix, binaryRel string) error {
 	for _, f := range zr.File {
-		rel := filepath.ToSlash(f.Name)
-		if rel == "" || rel == "." {
-			continue
-		}
-		if f.FileInfo().IsDir() && strings.HasSuffix(rel, "/") {
-			trimmed := strings.TrimSuffix(rel, "/")
-			if trimmed == "" {
+		name := filepath.ToSlash(f.Name)
+		if stripPrefix != "" {
+			if f.Name == project.MetaFileName {
 				continue
 			}
-			if err := project.ValidateRelPath(trimmed); err != nil {
-				return err
+			if !strings.HasPrefix(name, stripPrefix) {
+				return fmt.Errorf("process: unexpected archive entry %q", f.Name)
 			}
-			if err := os.MkdirAll(filepath.Join(destDir, filepath.FromSlash(trimmed)), 0o755); err != nil {
+			name = strings.TrimPrefix(name, stripPrefix)
+		}
+		if name == "" || name == "." || (f.FileInfo().IsDir() && strings.TrimSuffix(name, "/") == "") {
+			continue
+		}
+		rel := strings.TrimSuffix(name, "/")
+		if err := project.ValidateRelPath(rel); err != nil {
+			return fmt.Errorf("process: unsafe entry %q: %w", f.Name, err)
+		}
+		target := filepath.Join(destDir, filepath.FromSlash(rel))
+		if f.FileInfo().IsDir() {
+			if err := os.MkdirAll(target, 0o755); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := project.ValidateRelPath(rel); err != nil {
-			return err
-		}
-		target := filepath.Join(destDir, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
 		mode := f.Mode().Perm()
 		if mode == 0 {
 			mode = 0o644
+		}
+		if binaryRel != "" && rel == binaryRel {
+			mode = 0o755
 		}
 		if err := extractZipFile(f, target, mode); err != nil {
 			return err

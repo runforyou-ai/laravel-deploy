@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -56,21 +57,10 @@ type HostStatus struct {
 
 // Init 初始化单机或全部多机节点目录、安装二进制、同步裁剪后的配置并启用 systemd unit。
 func (d *Deployer) Init(ctx context.Context, cfg *config.Config, opts InitOptions) error {
-	hosts, err := cfg.ResolveHosts(opts.HostFilter)
-	if err != nil {
-		return err
-	}
-	for _, h := range hosts {
-		hostCfg, err := cfg.ConfigForHost(h)
-		if err != nil {
-			return err
-		}
+	return forEachHost(cfg, opts.HostFilter, "init", func(hostCfg *config.Config, h config.ResolvedHost) error {
 		slog.Info("remote: initializing host", "name", h.Name, "host", h.Target.Host, "primary", h.Primary, "services", h.Services)
-		if err := d.initSingleHost(ctx, hostCfg, opts); err != nil {
-			return fmt.Errorf("init failed on host %s (%s): %w", h.Name, h.Target.Host, err)
-		}
-	}
-	return nil
+		return d.initSingleHost(ctx, hostCfg, opts)
+	})
 }
 
 func (d *Deployer) initSingleHost(ctx context.Context, cfg *config.Config, opts InitOptions) error {
@@ -104,43 +94,36 @@ func (d *Deployer) initSingleHost(ctx context.Context, cfg *config.Config, opts 
 
 // Deploy 严格按 hosts 声明顺序逐台滚动发布；source=package 时本机仅构建打包一次。
 func (d *Deployer) Deploy(ctx context.Context, cfg *config.Config, opts DeployOptions) (project.PackageMeta, error) {
-	hosts, err := cfg.ResolveHosts(opts.HostFilter)
-	if err != nil {
-		return project.PackageMeta{}, err
-	}
-
 	var meta project.PackageMeta
 	pkgPath := opts.PackagePath
 	if cfg.Source == config.SourcePackage {
+		var err error
 		if pkgPath != "" {
 			meta, err = project.ReadMeta(pkgPath)
-			if err != nil {
-				return project.PackageMeta{}, err
-			}
 		} else {
 			meta, pkgPath, err = project.BuildAndPack(ctx, cfg, project.BuildPackOptions{
 				GitHash:   opts.GitHash,
 				SkipBuild: opts.SkipBuild,
 			})
-			if err != nil {
-				return project.PackageMeta{}, err
-			}
 		}
-	}
-
-	for _, h := range hosts {
-		hostCfg, err := cfg.ConfigForHost(h)
 		if err != nil {
 			return project.PackageMeta{}, err
 		}
+	}
+
+	err := forEachHost(cfg, opts.HostFilter, "deploy", func(hostCfg *config.Config, h config.ResolvedHost) error {
 		slog.Info("remote: rolling out host", "name", h.Name, "host", h.Target.Host, "primary", h.Primary, "services", h.Services)
 		hostMeta, err := d.deploySingleHost(ctx, hostCfg, pkgPath, meta, opts.GitRef)
 		if err != nil {
-			return project.PackageMeta{}, fmt.Errorf("deploy failed on host %s (%s): %w", h.Name, h.Target.Host, err)
+			return err
 		}
 		if meta.ReleaseID == "" && hostMeta.ReleaseID != "" {
 			meta = hostMeta
 		}
+		return nil
+	})
+	if err != nil {
+		return project.PackageMeta{}, err
 	}
 	return meta, nil
 }
@@ -197,21 +180,10 @@ func (d *Deployer) deploySingleHost(ctx context.Context, cfg *config.Config, pkg
 
 // RemoteReloadHosts 在全部或指定目标主机触发零停机热重载。
 func (d *Deployer) RemoteReloadHosts(ctx context.Context, cfg *config.Config, hostFilter, pkgPath, gitRef string) error {
-	hosts, err := cfg.ResolveHosts(hostFilter)
-	if err != nil {
-		return err
-	}
-	for _, h := range hosts {
-		hostCfg, err := cfg.ConfigForHost(h)
-		if err != nil {
-			return err
-		}
+	return forEachHost(cfg, hostFilter, "reload", func(hostCfg *config.Config, h config.ResolvedHost) error {
 		slog.Info("remote: reloading host", "name", h.Name, "host", h.Target.Host)
-		if err := d.reloadSingleHost(ctx, hostCfg, pkgPath, gitRef); err != nil {
-			return fmt.Errorf("reload failed on host %s (%s): %w", h.Name, h.Target.Host, err)
-		}
-	}
-	return nil
+		return d.reloadSingleHost(ctx, hostCfg, pkgPath, gitRef)
+	})
 }
 
 func (d *Deployer) reloadSingleHost(ctx context.Context, cfg *config.Config, pkgPath, gitRef string) error {
@@ -228,6 +200,47 @@ func (d *Deployer) reloadSingleHost(ctx context.Context, cfg *config.Config, pkg
 
 // RemoteRollbackHosts 在全部或指定目标主机执行零停机回滚。
 func (d *Deployer) RemoteRollbackHosts(ctx context.Context, cfg *config.Config, hostFilter, releaseID string) error {
+	return forEachHost(cfg, hostFilter, "rollback", func(hostCfg *config.Config, h config.ResolvedHost) error {
+		slog.Info("remote: rolling back host", "name", h.Name, "host", h.Target.Host)
+		cmd := strings.TrimSpace(fmt.Sprintf("%s %s rollback -c %s", serviceExecPrefix(h.Target), ShellQuote(h.Target.DeployBin), ShellQuote(remoteConfigPath(hostCfg))))
+		if releaseID != "" {
+			cmd += " --release " + ShellQuote(releaseID)
+		}
+		return d.Runner.RunSSH(ctx, h.Target, cmd, os.Stdout, os.Stderr)
+	})
+}
+
+// RemoteRestartHosts 按声明顺序重启全部或指定目标主机上的 systemd 服务。
+func (d *Deployer) RemoteRestartHosts(ctx context.Context, cfg *config.Config, hostFilter string) error {
+	return forEachHost(cfg, hostFilter, "restart", func(_ *config.Config, h config.ResolvedHost) error {
+		slog.Info("remote: restarting systemd service on host", "name", h.Name, "host", h.Target.Host)
+		return d.restartRemoteService(ctx, h.Target, cfg.App)
+	})
+}
+
+// RemoteStatusHosts 查询全部或指定目标主机的运行状态。
+func (d *Deployer) RemoteStatusHosts(ctx context.Context, cfg *config.Config, hostFilter string) ([]HostStatus, error) {
+	var results []HostStatus
+	err := forEachHost(cfg, hostFilter, "status", func(hostCfg *config.Config, h config.ResolvedHost) error {
+		st, err := d.statusSingleHost(ctx, hostCfg)
+		if err != nil {
+			return err
+		}
+		results = append(results, HostStatus{
+			Name:    h.Name,
+			Host:    h.Target.Host,
+			Primary: h.Primary,
+			Status:  st,
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func forEachHost(cfg *config.Config, hostFilter, action string, fn func(hostCfg *config.Config, h config.ResolvedHost) error) error {
 	hosts, err := cfg.ResolveHosts(hostFilter)
 	if err != nil {
 		return err
@@ -237,57 +250,11 @@ func (d *Deployer) RemoteRollbackHosts(ctx context.Context, cfg *config.Config, 
 		if err != nil {
 			return err
 		}
-		slog.Info("remote: rolling back host", "name", h.Name, "host", h.Target.Host)
-		cmd := strings.TrimSpace(fmt.Sprintf("%s %s rollback -c %s", serviceExecPrefix(h.Target), ShellQuote(h.Target.DeployBin), ShellQuote(remoteConfigPath(hostCfg))))
-		if releaseID != "" {
-			cmd += " --release " + ShellQuote(releaseID)
-		}
-		if err := d.Runner.RunSSH(ctx, h.Target, cmd, os.Stdout, os.Stderr); err != nil {
-			return fmt.Errorf("rollback failed on host %s (%s): %w", h.Name, h.Target.Host, err)
+		if err := fn(hostCfg, h); err != nil {
+			return fmt.Errorf("%s failed on host %s (%s): %w", action, h.Name, h.Target.Host, err)
 		}
 	}
 	return nil
-}
-
-// RemoteRestartHosts 按声明顺序重启全部或指定目标主机上的 systemd 服务。
-func (d *Deployer) RemoteRestartHosts(ctx context.Context, cfg *config.Config, hostFilter string) error {
-	hosts, err := cfg.ResolveHosts(hostFilter)
-	if err != nil {
-		return err
-	}
-	for _, h := range hosts {
-		slog.Info("remote: restarting systemd service on host", "name", h.Name, "host", h.Target.Host)
-		if err := d.restartRemoteService(ctx, h.Target, cfg.App); err != nil {
-			return fmt.Errorf("restart failed on host %s (%s): %w", h.Name, h.Target.Host, err)
-		}
-	}
-	return nil
-}
-
-// RemoteStatusHosts 查询全部或指定目标主机的运行状态。
-func (d *Deployer) RemoteStatusHosts(ctx context.Context, cfg *config.Config, hostFilter string) ([]HostStatus, error) {
-	hosts, err := cfg.ResolveHosts(hostFilter)
-	if err != nil {
-		return nil, err
-	}
-	results := make([]HostStatus, 0, len(hosts))
-	for _, h := range hosts {
-		hostCfg, err := cfg.ConfigForHost(h)
-		if err != nil {
-			return nil, err
-		}
-		st, err := d.statusSingleHost(ctx, hostCfg)
-		if err != nil {
-			return nil, fmt.Errorf("status failed on host %s (%s): %w", h.Name, h.Target.Host, err)
-		}
-		results = append(results, HostStatus{
-			Name:    h.Name,
-			Host:    h.Target.Host,
-			Primary: h.Primary,
-			Status:  st,
-		})
-	}
-	return results, nil
 }
 
 func (d *Deployer) statusSingleHost(ctx context.Context, cfg *config.Config) (daemon.StatusResponse, error) {
@@ -364,7 +331,7 @@ func pickTargetHost(cfg *config.Config, hostFilter string) (*config.Config, conf
 func (d *Deployer) installRemoteBinary(ctx context.Context, target config.TargetConfig, localPath, remoteDest string, force bool, tmpTag string) error {
 	needUpload := force
 	if !needUpload {
-		err := d.Runner.RunSSH(ctx, target, fmt.Sprintf("test -x %s", ShellQuote(remoteDest)), ioDiscard{}, ioDiscard{})
+		err := d.Runner.RunSSH(ctx, target, fmt.Sprintf("test -x %s", ShellQuote(remoteDest)), io.Discard, io.Discard)
 		needUpload = err != nil
 	}
 	if !needUpload {
@@ -413,7 +380,7 @@ func (d *Deployer) syncRemoteConfigs(ctx context.Context, cfg *config.Config) (b
 		}
 	} else {
 		testCmd := strings.TrimSpace(fmt.Sprintf("%s test -f %s", serviceExecPrefix(target), ShellQuote(remoteEnvPath(cfg))))
-		if err := d.Runner.RunSSH(ctx, target, testCmd, ioDiscard{}, ioDiscard{}); err == nil {
+		if err := d.Runner.RunSSH(ctx, target, testCmd, io.Discard, io.Discard); err == nil {
 			hasEnv = true
 		}
 	}
@@ -543,7 +510,3 @@ func serviceExecPrefix(target config.TargetConfig) string {
 	}
 	return sudoPrefix(target)
 }
-
-type ioDiscard struct{}
-
-func (ioDiscard) Write(p []byte) (int, error) { return len(p), nil }
