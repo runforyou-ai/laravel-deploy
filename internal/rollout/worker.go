@@ -11,6 +11,7 @@ import (
 
 	"github.com/runforyou-ai/laravel-deploy/internal/config"
 	"github.com/runforyou-ai/laravel-deploy/internal/process"
+	"golang.org/x/sync/errgroup"
 )
 
 // WorkerManager 管理全部 mode=worker 后台常驻进程，发布时先优雅停止旧实例，再并行启动新版本副本。
@@ -164,42 +165,28 @@ func (m *WorkerManager) RolloutServices(ctx context.Context, svcNames []string, 
 
 // startReplicasParallel 并行拉起同一个 worker 服务的多个副本并同时完成 min_ready 校验。
 func (m *WorkerManager) startReplicasParallel(ctx context.Context, svcName string, svc config.ServiceConfig, res process.ReleaseResult) ([]*process.Instance, error) {
-	batchCtx, cancelBatch := context.WithCancel(ctx)
-	defer cancelBatch()
-
+	g, batchCtx := errgroup.WithContext(ctx)
 	insts := make([]*process.Instance, svc.Replicas)
-	errs := make([]error, svc.Replicas)
-	var wg sync.WaitGroup
 
 	for i := 0; i < svc.Replicas; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
+		idx := i
+		g.Go(func() error {
 			inst, err := m.sup.StartSimple(batchCtx, svcName, svc, res)
 			if err != nil {
-				errs[idx] = err
-				cancelBatch()
-				return
+				return err
 			}
 			insts[idx] = inst
-		}(i)
+			return nil
+		})
 	}
-	wg.Wait()
 
-	var firstErr error
-	for _, err := range errs {
-		if err != nil {
-			firstErr = err
-			break
-		}
-	}
-	if firstErr != nil {
+	if err := g.Wait(); err != nil {
 		for _, inst := range insts {
 			if inst != nil {
 				m.sup.StopDirect(inst, 3*time.Second)
 			}
 		}
-		return nil, fmt.Errorf("start worker service %q: %w", svcName, firstErr)
+		return nil, fmt.Errorf("start worker service %q: %w", svcName, err)
 	}
 	return insts, nil
 }

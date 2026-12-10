@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,14 +14,25 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 
+	"github.com/dustin/go-humanize"
 	"github.com/runforyou-ai/laravel-deploy/internal/config"
 	"github.com/runforyou-ai/laravel-deploy/internal/daemon"
 	"github.com/runforyou-ai/laravel-deploy/internal/project"
 	"github.com/runforyou-ai/laravel-deploy/internal/remote"
+	"github.com/spf13/cobra"
 )
 
 const version = "0.2.0"
+
+type exitCodeError struct {
+	code int
+	err  error
+}
+
+func (e exitCodeError) Error() string { return e.err.Error() }
+func (e exitCodeError) Unwrap() error { return e.err }
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -31,520 +41,542 @@ func main() {
 func run(args []string, stdout, stderr io.Writer) int {
 	slog.SetDefault(slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
-	if len(args) == 0 {
-		printUsage(stdout)
-		return 0
-	}
-
-	subcmd := args[0]
-	rest := args[1:]
-
-	switch subcmd {
-	case "-h", "--help", "help":
-		printUsage(stdout)
-		return 0
-	case "-v", "--version", "version":
-		fmt.Fprintf(stdout, "laravel-deploy %s\n", version)
-		return 0
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	var err error
-	switch subcmd {
-	case "pack":
-		err = cmdPack(ctx, rest, stdout, stderr)
-	case "serve":
-		err = cmdServe(ctx, rest, stderr)
-	case "reload":
-		err = cmdReload(ctx, rest, stdout, stderr)
-	case "rollback":
-		err = cmdRollback(ctx, rest, stdout, stderr)
-	case "restart":
-		err = cmdRestart(ctx, rest, stdout, stderr)
-	case "status":
-		err = cmdStatus(ctx, rest, stdout, stderr)
-	case "exec":
-		var exitCode int
-		exitCode, err = cmdExec(ctx, rest, stderr)
-		if err != nil {
-			fmt.Fprintln(stderr, "错误:", err)
-			return exitCode
-		}
-		return 0
-	case "run":
-		err = cmdRunTask(ctx, rest, stdout, stderr)
-	case "logs":
-		err = cmdLogs(ctx, rest, stderr)
-	case "render":
-		err = cmdRender(rest, stdout, stderr)
-	case "install":
-		err = cmdInstall(rest, stdout, stderr)
-	case "init":
-		err = cmdInit(ctx, rest, stdout, stderr)
-	case "deploy":
-		err = cmdDeploy(ctx, rest, stdout, stderr)
-	default:
-		fmt.Fprintf(stderr, "未知子命令 %q\n\n", subcmd)
-		printUsage(stderr)
-		return 2
-	}
+	root := newRootCmd()
+	root.SetOut(stdout)
+	root.SetErr(stderr)
+	root.SetArgs(args)
 
-	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
+	if err := root.ExecuteContext(ctx); err != nil {
 		fmt.Fprintln(stderr, "错误:", err)
+		var codeErr exitCodeError
+		if errors.As(err, &codeErr) && codeErr.code > 0 {
+			return codeErr.code
+		}
 		return 1
 	}
 	return 0
 }
 
-func cmdPack(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := newFlagSet("pack", stderr)
-	cfgPath := fs.String("c", "laravel-deploy.yaml", "配置文件路径")
-	outPath := fs.String("o", "", "输出 .pkg 路径")
-	skipBuild := fs.Bool("skip-build", false, "跳过 build.command 直接打包现有产物")
-	gitHash := fs.String("git-hash", "", "手动指定 Git 提交短哈希")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
+func newRootCmd() *cobra.Command {
+	var cfgPath string
 
-	cfg, err := config.Load(*cfgPath)
-	if err != nil {
-		return err
+	root := &cobra.Command{
+		Use:           "laravel-deploy",
+		Short:         "面向 Laravel Go / Rust / PHP (FrankenPHP Octane) 的单机与多机零停机部署工具",
+		Version:       version,
+		SilenceUsage:  true,
+		SilenceErrors: true,
 	}
-	meta, writtenPath, err := project.BuildAndPack(ctx, cfg, project.BuildPackOptions{
-		OutputPath: *outPath,
-		GitHash:    *gitHash,
-		SkipBuild:  *skipBuild,
-	})
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "已生成应用包: %s\n版本标识: %s\n内容摘要: %s\n", writtenPath, meta.ReleaseID, meta.PayloadSHA256)
-	return nil
+	root.SetVersionTemplate("laravel-deploy {{.Version}}\n")
+	root.PersistentFlags().StringVarP(&cfgPath, "config", "c", "laravel-deploy.yaml", "配置文件路径")
+
+	root.AddGroup(
+		&cobra.Group{ID: "core", Title: "核心命令:"},
+		&cobra.Group{ID: "remote", Title: "远程部署与运维:"},
+	)
+
+	root.AddCommand(
+		newPackCmd(&cfgPath),
+		newServeCmd(&cfgPath),
+		newReloadCmd(&cfgPath),
+		newRollbackCmd(&cfgPath),
+		newStatusCmd(&cfgPath),
+		newExecCmd(&cfgPath),
+		newRunTaskCmd(&cfgPath),
+		newInitCmd(&cfgPath),
+		newDeployCmd(&cfgPath),
+		newRestartCmd(&cfgPath),
+		newLogsCmd(&cfgPath),
+		newRenderCmd(&cfgPath),
+		newInstallCmd(&cfgPath),
+	)
+	return root
 }
 
-func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
-	fs := newFlagSet("serve", stderr)
-	cfgPath := fs.String("c", "laravel-deploy.yaml", "配置文件路径")
-	if err := fs.Parse(args); err != nil {
-		return err
+func addRemoteFlags(cmd *cobra.Command, target, host *string, required bool) {
+	cmd.Flags().StringVarP(target, "target", "t", "", "远程部署目标名称")
+	cmd.Flags().StringVar(host, "host", "", "多机目标时指定节点名称")
+	if required {
+		_ = cmd.MarkFlagRequired("target")
 	}
-
-	cfg, err := config.Load(*cfgPath)
-	if err != nil {
-		return err
-	}
-	return daemon.New(cfg).Run(ctx)
 }
 
-func cmdReload(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := newFlagSet("reload", stderr)
-	cfgPath := fs.String("c", "laravel-deploy.yaml", "配置文件路径")
-	target := fs.String("t", "", "远程部署目标名称")
-	hostFilter := fs.String("host", "", "多机目标时指定单个节点名称")
-	pkgPath := fs.String("package", "", "覆盖加载的应用包路径")
-	gitRef := fs.String("ref", "", "指定 Git 分支、标签或提交哈希")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
+func newPackCmd(cfgPath *string) *cobra.Command {
+	var outPath, gitHash string
+	var skipBuild bool
 
-	cfg, err := config.LoadWithTarget(*cfgPath, *target)
-	if err != nil {
-		return err
-	}
-	if *target != "" {
-		return remote.NewDeployer(nil).RemoteReloadHosts(ctx, cfg, *hostFilter, *pkgPath, *gitRef)
-	}
-
-	client, err := daemon.NewClient(cfg.AdminFile())
-	if err != nil {
-		return err
-	}
-	resp, err := client.Reload(ctx, daemon.ReloadRequest{
-		PackagePath: *pkgPath,
-		GitRef:      *gitRef,
-	})
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "热切换完成: %s (耗时 %dms)\n", resp.ReleaseID, resp.DurationMs)
-	return nil
-}
-
-func cmdRollback(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := newFlagSet("rollback", stderr)
-	cfgPath := fs.String("c", "laravel-deploy.yaml", "配置文件路径")
-	target := fs.String("t", "", "远程部署目标名称")
-	hostFilter := fs.String("host", "", "多机目标时指定单个节点名称")
-	releaseID := fs.String("release", "", "指定回滚的版本标识（默认上一版本）")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-
-	cfg, err := config.LoadWithTarget(*cfgPath, *target)
-	if err != nil {
-		return err
-	}
-	if *target != "" {
-		return remote.NewDeployer(nil).RemoteRollbackHosts(ctx, cfg, *hostFilter, *releaseID)
-	}
-
-	client, err := daemon.NewClient(cfg.AdminFile())
-	if err != nil {
-		return err
-	}
-	resp, err := client.Rollback(ctx, *releaseID)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "零停机回滚完成: %s (耗时 %dms)\n", resp.ReleaseID, resp.DurationMs)
-	return nil
-}
-
-func cmdRestart(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := newFlagSet("restart", stderr)
-	cfgPath := fs.String("c", "laravel-deploy.yaml", "配置文件路径")
-	target := fs.String("t", "", "远程部署目标名称（必填）")
-	hostFilter := fs.String("host", "", "多机目标时指定单个节点名称")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if *target == "" {
-		return errors.New("restart 需要通过 -t <target> 指定远程部署目标")
-	}
-
-	cfg, err := config.LoadWithTarget(*cfgPath, *target)
-	if err != nil {
-		return err
-	}
-	if err := remote.NewDeployer(nil).RemoteRestartHosts(ctx, cfg, *hostFilter); err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "远程目标 %s systemd 服务重启完成。\n", *target)
-	return nil
-}
-
-func cmdStatus(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := newFlagSet("status", stderr)
-	cfgPath := fs.String("c", "laravel-deploy.yaml", "配置文件路径")
-	target := fs.String("t", "", "远程部署目标名称")
-	hostFilter := fs.String("host", "", "多机目标时指定单个节点名称")
-	asJSON := fs.Bool("json", false, "以 JSON 格式输出状态")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-
-	cfg, err := config.LoadWithTarget(*cfgPath, *target)
-	if err != nil {
-		return err
-	}
-
-	if *target != "" {
-		results, err := remote.NewDeployer(nil).RemoteStatusHosts(ctx, cfg, *hostFilter)
-		if err != nil {
-			return err
-		}
-		if *asJSON {
-			enc := json.NewEncoder(stdout)
-			enc.SetIndent("", "  ")
-			if len(cfg.Target.Hosts) == 0 && len(results) == 1 {
-				return enc.Encode(results[0].Status)
+	cmd := &cobra.Command{
+		Use:     "pack",
+		GroupID: "core",
+		Short:   "构建并打包应用二进制与静态资源为单文件 .pkg",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.Load(*cfgPath)
+			if err != nil {
+				return err
 			}
-			return enc.Encode(results)
-		}
-		for i, item := range results {
-			if len(results) > 1 || len(cfg.Target.Hosts) > 0 {
-				tag := ""
-				if item.Primary {
-					tag = " [primary]"
-				}
-				if i > 0 {
-					fmt.Fprintln(stdout)
-				}
-				fmt.Fprintf(stdout, "=== 节点 %s (%s)%s ===\n", item.Name, item.Host, tag)
+			meta, writtenPath, err := project.BuildAndPack(cmd.Context(), cfg, project.BuildPackOptions{
+				OutputPath: outPath,
+				GitHash:    gitHash,
+				SkipBuild:  skipBuild,
+			})
+			if err != nil {
+				return err
 			}
-			printStatusTable(stdout, item.Status)
-		}
-		return nil
-	}
-
-	client, err := daemon.NewClient(cfg.AdminFile())
-	if err != nil {
-		return err
-	}
-	st, err := client.Status(ctx)
-	if err != nil {
-		return err
-	}
-
-	if *asJSON {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(st)
-	}
-	printStatusTable(stdout, st)
-	return nil
-}
-
-func cmdExec(ctx context.Context, args []string, stderr io.Writer) (int, error) {
-	fs := newFlagSet("exec", stderr)
-	cfgPath := fs.String("c", "laravel-deploy.yaml", "配置文件路径")
-	target := fs.String("t", "", "远程部署目标名称")
-	hostFilter := fs.String("host", "", "多机目标时指定单个节点名称")
-	releaseID := fs.String("release", "", "指定版本标识（默认当前活跃版本）")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0, nil
-		}
-		return 2, err
-	}
-
-	cmdArgs := fs.Args()
-	if len(cmdArgs) == 0 {
-		return 2, errors.New("需要指定透传给应用可执行文件的参数，例如: laravel-deploy exec -- migrate --force")
-	}
-
-	cfg, err := config.LoadWithTarget(*cfgPath, *target)
-	if err != nil {
-		return 1, err
-	}
-
-	if *target != "" {
-		err = remote.NewDeployer(nil).RemoteExec(ctx, cfg, *hostFilter, *releaseID, cmdArgs)
-	} else {
-		err = daemon.Exec(ctx, cfg, *releaseID, cmdArgs)
-	}
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return exitErr.ExitCode(), err
-		}
-		return 1, err
-	}
-	return 0, nil
-}
-
-func cmdRunTask(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := newFlagSet("run", stderr)
-	cfgPath := fs.String("c", "laravel-deploy.yaml", "配置文件路径")
-	target := fs.String("t", "", "远程部署目标名称")
-	hostFilter := fs.String("host", "", "多机目标时指定单个节点名称")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-
-	cfg, err := config.LoadWithTarget(*cfgPath, *target)
-	if err != nil {
-		return err
-	}
-	rest := fs.Args()
-	if len(rest) == 0 {
-		if len(cfg.Tasks) == 0 {
-			fmt.Fprintln(stdout, "未声明任何命名任务。")
+			fmt.Fprintf(cmd.OutOrStdout(), "已生成应用包: %s\n版本标识: %s\n内容摘要: %s\n", writtenPath, meta.ReleaseID, meta.PayloadSHA256)
 			return nil
-		}
-		names := make([]string, 0, len(cfg.Tasks))
-		for name := range cfg.Tasks {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		fmt.Fprintln(stdout, "已声明任务:")
-		for _, name := range names {
-			fmt.Fprintf(stdout, "  %-16s %s\n", name, cfg.Tasks[name].Description)
-		}
-		return nil
+		},
 	}
+	cmd.Flags().StringVarP(&outPath, "output", "o", "", "输出 .pkg 路径")
+	cmd.Flags().BoolVar(&skipBuild, "skip-build", false, "跳过 build.command 直接打包现有产物")
+	cmd.Flags().StringVar(&gitHash, "git-hash", "", "手动指定 Git 提交短哈希")
+	return cmd
+}
 
-	taskName := rest[0]
-	task, ok := cfg.Tasks[taskName]
-	if !ok {
-		return fmt.Errorf("未知任务 %q", taskName)
-	}
-	switch {
-	case task.Local != "":
-		return project.RunLocalCommand(ctx, cfg.ConfigDir, nil, task.Local)
-	case task.Shell != "":
-		if *target == "" {
-			return errors.New("shell 类型任务需要通过 -t <target> 指定远程部署目标")
-		}
-		return remote.NewDeployer(nil).RunRemoteShell(ctx, cfg, *hostFilter, task.Shell)
-	case len(task.App) > 0:
-		if *target != "" {
-			return remote.NewDeployer(nil).RemoteExec(ctx, cfg, *hostFilter, "", task.App)
-		}
-		return daemon.Exec(ctx, cfg, "", task.App)
-	default:
-		return fmt.Errorf("任务 %q 未配置执行内容", taskName)
+func newServeCmd(cfgPath *string) *cobra.Command {
+	return &cobra.Command{
+		Use:     "serve",
+		GroupID: "core",
+		Short:   "启动前台守护进程（内置 HTTP 反代、整分调度、崩溃自愈与资源限制）",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.Load(*cfgPath)
+			if err != nil {
+				return err
+			}
+			return daemon.New(cfg).Run(cmd.Context())
+		},
 	}
 }
 
-func cmdLogs(ctx context.Context, args []string, stderr io.Writer) error {
-	fs := newFlagSet("logs", stderr)
-	cfgPath := fs.String("c", "laravel-deploy.yaml", "配置文件路径")
-	target := fs.String("t", "", "远程部署目标名称（必填）")
-	hostFilter := fs.String("host", "", "多机目标时指定单个节点名称（默认主节点）")
-	follow := fs.Bool("f", false, "持续跟踪最新日志")
-	lines := fs.Int("n", 100, "显示末尾日志行数")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if *target == "" {
-		return errors.New("logs 需要通过 -t <target> 指定远程部署目标")
-	}
+func newReloadCmd(cfgPath *string) *cobra.Command {
+	var target, host, pkgPath, gitRef string
 
-	cfg, err := config.LoadWithTarget(*cfgPath, *target)
-	if err != nil {
-		return err
+	cmd := &cobra.Command{
+		Use:     "reload",
+		GroupID: "core",
+		Short:   "加载新应用包或 Git 引用并按 rollout 编排零停机热切换",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.LoadWithTarget(*cfgPath, target)
+			if err != nil {
+				return err
+			}
+			if target != "" {
+				return remote.NewDeployer(nil).RemoteReloadHosts(cmd.Context(), cfg, host, pkgPath, gitRef)
+			}
+			client, err := daemon.NewClient(cfg.AdminFile())
+			if err != nil {
+				return err
+			}
+			resp, err := client.Reload(cmd.Context(), daemon.ReloadRequest{
+				PackagePath: pkgPath,
+				GitRef:      gitRef,
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "热切换完成: %s (耗时 %dms)\n", resp.ReleaseID, resp.DurationMs)
+			return nil
+		},
 	}
-	return remote.NewDeployer(nil).RemoteLogs(ctx, cfg, *hostFilter, *follow, *lines)
+	addRemoteFlags(cmd, &target, &host, false)
+	cmd.Flags().StringVar(&pkgPath, "package", "", "覆盖加载的应用包路径")
+	cmd.Flags().StringVar(&gitRef, "ref", "", "指定 Git 分支、标签或提交哈希")
+	return cmd
 }
 
-func cmdRender(args []string, stdout, stderr io.Writer) error {
-	fs := newFlagSet("render", stderr)
-	cfgPath := fs.String("c", "laravel-deploy.yaml", "配置文件路径")
-	target := fs.String("t", "", "远程部署目标名称")
-	hostFilter := fs.String("host", "", "多机目标时指定单个节点名称")
-	_ = fs.Bool("systemd", true, "输出 systemd unit 配置")
-	user := fs.String("user", "", "覆盖 systemd 运行用户")
-	deployBin := fs.String("deploy-bin", "", "覆盖 laravel-deploy 可执行文件路径")
-	configPathOpt := fs.String("config-path", "", "覆盖 unit 中使用的 laravel-deploy.yaml 路径")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
+func newRollbackCmd(cfgPath *string) *cobra.Command {
+	var target, host, releaseID string
 
-	cfg, err := config.LoadWithTarget(*cfgPath, *target)
-	if err != nil {
-		return err
+	cmd := &cobra.Command{
+		Use:     "rollback",
+		GroupID: "core",
+		Short:   "零停机回滚至指定或上一历史版本",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.LoadWithTarget(*cfgPath, target)
+			if err != nil {
+				return err
+			}
+			if target != "" {
+				return remote.NewDeployer(nil).RemoteRollbackHosts(cmd.Context(), cfg, host, releaseID)
+			}
+			client, err := daemon.NewClient(cfg.AdminFile())
+			if err != nil {
+				return err
+			}
+			resp, err := client.Rollback(cmd.Context(), releaseID)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "零停机回滚完成: %s (耗时 %dms)\n", resp.ReleaseID, resp.DurationMs)
+			return nil
+		},
 	}
-
-	renderCfg := cfg
-	if *target != "" {
-		hosts, err := cfg.ResolveHosts(*hostFilter)
-		if err != nil {
-			return err
-		}
-		renderCfg, err = cfg.ConfigForHost(hosts[0])
-		if err != nil {
-			return err
-		}
-	}
-	u := *user
-	if u == "" {
-		u = renderCfg.Target.ServiceUser
-	}
-	db := *deployBin
-	if db == "" {
-		db = renderCfg.Target.DeployBin
-	}
-	cp := *configPathOpt
-	if cp == "" && renderCfg.Target.RemoteDir != "" {
-		cp = strings.TrimRight(renderCfg.Target.RemoteDir, "/") + "/laravel-deploy.yaml"
-	}
-	fmt.Fprint(stdout, remote.RenderSystemdUnit(renderCfg, remote.SystemdOptions{
-		DeployBin:  db,
-		ConfigPath: cp,
-		User:       u,
-	}))
-	return nil
+	addRemoteFlags(cmd, &target, &host, false)
+	cmd.Flags().StringVar(&releaseID, "release", "", "指定回滚的版本标识")
+	return cmd
 }
 
-func cmdInstall(args []string, stdout, stderr io.Writer) error {
-	fs := newFlagSet("install", stderr)
-	cfgPath := fs.String("c", "laravel-deploy.yaml", "配置文件路径")
-	user := fs.String("user", "", "systemd 服务运行用户")
-	deployBin := fs.String("deploy-bin", "", "laravel-deploy 二进制路径（默认当前可执行文件）")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
+func newStatusCmd(cfgPath *string) *cobra.Command {
+	var target, host string
+	var asJSON bool
 
-	cfg, err := config.Load(*cfgPath)
-	if err != nil {
-		return err
+	cmd := &cobra.Command{
+		Use:     "status",
+		GroupID: "core",
+		Short:   "查看守护进程、服务实例、调度任务与活跃连接状态",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.LoadWithTarget(*cfgPath, target)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if target != "" {
+				results, err := remote.NewDeployer(nil).RemoteStatusHosts(cmd.Context(), cfg, host)
+				if err != nil {
+					return err
+				}
+				if asJSON {
+					enc := json.NewEncoder(out)
+					enc.SetIndent("", "  ")
+					if len(cfg.Target.Hosts) == 0 && len(results) == 1 {
+						return enc.Encode(results[0].Status)
+					}
+					return enc.Encode(results)
+				}
+				for i, item := range results {
+					if len(results) > 1 || len(cfg.Target.Hosts) > 0 {
+						tag := ""
+						if item.Primary {
+							tag = " [primary]"
+						}
+						if i > 0 {
+							fmt.Fprintln(out)
+						}
+						fmt.Fprintf(out, "=== 节点 %s (%s)%s ===\n", item.Name, item.Host, tag)
+					}
+					printStatusTable(out, item.Status)
+				}
+				return nil
+			}
+
+			client, err := daemon.NewClient(cfg.AdminFile())
+			if err != nil {
+				return err
+			}
+			st, err := client.Status(cmd.Context())
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(st)
+			}
+			printStatusTable(out, st)
+			return nil
+		},
 	}
-	db := *deployBin
-	if db == "" {
-		db, err = os.Executable()
-		if err != nil {
-			return err
-		}
-	}
-	unitPath, err := remote.InstallLocalSystemdUnit(cfg, remote.SystemdOptions{
-		DeployBin:  db,
-		ConfigPath: *cfgPath,
-		User:       *user,
-	})
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "已安装并启用 systemd 服务: %s\n", unitPath)
-	return nil
+	addRemoteFlags(cmd, &target, &host, false)
+	cmd.Flags().BoolVar(&asJSON, "json", false, "以 JSON 格式输出状态")
+	return cmd
 }
 
-func cmdInit(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := newFlagSet("init", stderr)
-	cfgPath := fs.String("c", "laravel-deploy.yaml", "配置文件路径")
-	target := fs.String("t", "", "远程部署目标名称（必填）")
-	hostFilter := fs.String("host", "", "多机目标时仅初始化指定节点")
-	deployBin := fs.String("deploy-bin", "", "本地预编译的远程 laravel-deploy 二进制路径")
-	upgradeDeploy := fs.Bool("upgrade-deploy", false, "强制覆盖更新远程 laravel-deploy 二进制")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if *target == "" {
-		return errors.New("init 需要通过 -t <target> 指定远程部署目标")
-	}
+func newExecCmd(cfgPath *string) *cobra.Command {
+	var target, host, releaseID string
 
-	cfg, err := config.LoadWithTarget(*cfgPath, *target)
-	if err != nil {
-		return err
+	cmd := &cobra.Command{
+		Use:     "exec [flags] -- <args...>",
+		GroupID: "core",
+		Short:   "在当前或指定版本目录与环境变量下运行子命令",
+		Args:    cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := config.LoadWithTarget(*cfgPath, target)
+			if err != nil {
+				return err
+			}
+			if target != "" {
+				err = remote.NewDeployer(nil).RemoteExec(cmd.Context(), cfg, host, releaseID, args)
+			} else {
+				err = daemon.Exec(cmd.Context(), cfg, releaseID, args)
+			}
+			if err != nil {
+				var exitErr *exec.ExitError
+				if errors.As(err, &exitErr) {
+					return exitCodeError{code: exitErr.ExitCode(), err: err}
+				}
+				return err
+			}
+			return nil
+		},
 	}
-	if err := remote.NewDeployer(nil).Init(ctx, cfg, remote.InitOptions{
-		HostFilter:    *hostFilter,
-		DeployBinPath: *deployBin,
-		UpgradeDeploy: *upgradeDeploy,
-	}); err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "远程目标 %s 初始化完成。\n", *target)
-	return nil
+	addRemoteFlags(cmd, &target, &host, false)
+	cmd.Flags().StringVar(&releaseID, "release", "", "指定版本标识")
+	return cmd
 }
 
-func cmdDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := newFlagSet("deploy", stderr)
-	cfgPath := fs.String("c", "laravel-deploy.yaml", "配置文件路径")
-	target := fs.String("t", "", "远程部署目标名称（必填）")
-	hostFilter := fs.String("host", "", "多机目标时仅发布指定节点")
-	pkgPath := fs.String("package", "", "直接发布指定的本地 .pkg 文件")
-	gitRef := fs.String("ref", "", "source=git 时指定发布分支、标签或提交哈希")
-	skipBuild := fs.Bool("skip-build", false, "跳过 build.command 直接打包现有产物")
-	gitHash := fs.String("git-hash", "", "手动指定 Git 提交短哈希")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if *target == "" {
-		return errors.New("deploy 需要通过 -t <target> 指定远程部署目标")
-	}
+func newRunTaskCmd(cfgPath *string) *cobra.Command {
+	var target, host string
 
-	cfg, err := config.LoadWithTarget(*cfgPath, *target)
-	if err != nil {
-		return err
+	cmd := &cobra.Command{
+		Use:     "run [task]",
+		GroupID: "core",
+		Short:   "列出或执行 laravel-deploy.yaml 中声明的命名任务",
+		Args:    cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := config.LoadWithTarget(*cfgPath, target)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if len(args) == 0 {
+				if len(cfg.Tasks) == 0 {
+					fmt.Fprintln(out, "未声明任何命名任务。")
+					return nil
+				}
+				names := make([]string, 0, len(cfg.Tasks))
+				for name := range cfg.Tasks {
+					names = append(names, name)
+				}
+				sort.Strings(names)
+				fmt.Fprintln(out, "已声明任务:")
+				tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+				for _, name := range names {
+					fmt.Fprintf(tw, "  %s\t%s\n", name, cfg.Tasks[name].Description)
+				}
+				return tw.Flush()
+			}
+
+			taskName := args[0]
+			task, ok := cfg.Tasks[taskName]
+			if !ok {
+				return fmt.Errorf("未知任务 %q", taskName)
+			}
+			switch {
+			case task.Local != "":
+				return project.RunLocalCommand(cmd.Context(), cfg.ConfigDir, nil, task.Local)
+			case task.Shell != "":
+				if target == "" {
+					return errors.New("shell 类型任务需要通过 -t/--target 指定远程部署目标")
+				}
+				return remote.NewDeployer(nil).RunRemoteShell(cmd.Context(), cfg, host, task.Shell)
+			case len(task.App) > 0:
+				if target != "" {
+					return remote.NewDeployer(nil).RemoteExec(cmd.Context(), cfg, host, "", task.App)
+				}
+				return daemon.Exec(cmd.Context(), cfg, "", task.App)
+			default:
+				return fmt.Errorf("任务 %q 未配置执行内容", taskName)
+			}
+		},
 	}
-	meta, err := remote.NewDeployer(nil).Deploy(ctx, cfg, remote.DeployOptions{
-		HostFilter:  *hostFilter,
-		PackagePath: *pkgPath,
-		GitRef:      *gitRef,
-		SkipBuild:   *skipBuild,
-		GitHash:     *gitHash,
-	})
-	if err != nil {
-		return err
+	addRemoteFlags(cmd, &target, &host, false)
+	return cmd
+}
+
+func newInitCmd(cfgPath *string) *cobra.Command {
+	var target, host, deployBin string
+	var upgradeDeploy bool
+
+	cmd := &cobra.Command{
+		Use:     "init",
+		GroupID: "remote",
+		Short:   "初始化单机或多机节点目录、安装守护进程并启用 systemd 服务",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.LoadWithTarget(*cfgPath, target)
+			if err != nil {
+				return err
+			}
+			if err := remote.NewDeployer(nil).Init(cmd.Context(), cfg, remote.InitOptions{
+				HostFilter:    host,
+				DeployBinPath: deployBin,
+				UpgradeDeploy: upgradeDeploy,
+			}); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "远程目标 %s 初始化完成。\n", target)
+			return nil
+		},
 	}
-	fmt.Fprintf(stdout, "发布成功: %s -> %s (版本: %s)\n", cfg.App, *target, meta.ReleaseID)
-	return nil
+	addRemoteFlags(cmd, &target, &host, true)
+	cmd.Flags().StringVar(&deployBin, "deploy-bin", "", "本地预编译的远程 laravel-deploy 二进制路径")
+	cmd.Flags().BoolVar(&upgradeDeploy, "upgrade-deploy", false, "覆盖更新远程 laravel-deploy 二进制")
+	return cmd
+}
+
+func newDeployCmd(cfgPath *string) *cobra.Command {
+	var target, host, pkgPath, gitRef, gitHash string
+	var skipBuild bool
+
+	cmd := &cobra.Command{
+		Use:     "deploy",
+		GroupID: "remote",
+		Short:   "严格按 hosts 顺序零停机滚动发布",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.LoadWithTarget(*cfgPath, target)
+			if err != nil {
+				return err
+			}
+			meta, err := remote.NewDeployer(nil).Deploy(cmd.Context(), cfg, remote.DeployOptions{
+				HostFilter:  host,
+				PackagePath: pkgPath,
+				GitRef:      gitRef,
+				SkipBuild:   skipBuild,
+				GitHash:     gitHash,
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "发布成功: %s -> %s (版本: %s)\n", cfg.App, target, meta.ReleaseID)
+			return nil
+		},
+	}
+	addRemoteFlags(cmd, &target, &host, true)
+	cmd.Flags().StringVar(&pkgPath, "package", "", "直接发布指定的本地 .pkg 文件")
+	cmd.Flags().StringVar(&gitRef, "ref", "", "source=git 时指定发布分支、标签或提交哈希")
+	cmd.Flags().BoolVar(&skipBuild, "skip-build", false, "跳过 build.command 直接打包现有产物")
+	cmd.Flags().StringVar(&gitHash, "git-hash", "", "手动指定 Git 提交短哈希")
+	return cmd
+}
+
+func newRestartCmd(cfgPath *string) *cobra.Command {
+	var target, host string
+
+	cmd := &cobra.Command{
+		Use:     "restart",
+		GroupID: "remote",
+		Short:   "重启远程主机上的 systemd 托管服务",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.LoadWithTarget(*cfgPath, target)
+			if err != nil {
+				return err
+			}
+			if err := remote.NewDeployer(nil).RemoteRestartHosts(cmd.Context(), cfg, host); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "远程目标 %s systemd 服务重启完成。\n", target)
+			return nil
+		},
+	}
+	addRemoteFlags(cmd, &target, &host, true)
+	return cmd
+}
+
+func newLogsCmd(cfgPath *string) *cobra.Command {
+	var target, host string
+	var follow bool
+	var lines int
+
+	cmd := &cobra.Command{
+		Use:     "logs",
+		GroupID: "remote",
+		Short:   "通过 journalctl 查看远程 systemd 日志",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.LoadWithTarget(*cfgPath, target)
+			if err != nil {
+				return err
+			}
+			return remote.NewDeployer(nil).RemoteLogs(cmd.Context(), cfg, host, follow, lines)
+		},
+	}
+	addRemoteFlags(cmd, &target, &host, true)
+	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "持续跟踪最新日志")
+	cmd.Flags().IntVarP(&lines, "lines", "n", 100, "显示末尾日志行数")
+	return cmd
+}
+
+func newRenderCmd(cfgPath *string) *cobra.Command {
+	var target, host, user, deployBin, configPathOpt string
+
+	cmd := &cobra.Command{
+		Use:     "render",
+		GroupID: "remote",
+		Short:   "输出 systemd unit 配置模板",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.LoadWithTarget(*cfgPath, target)
+			if err != nil {
+				return err
+			}
+			renderCfg := cfg
+			if target != "" {
+				hosts, err := cfg.ResolveHosts(host)
+				if err != nil {
+					return err
+				}
+				renderCfg, err = cfg.ConfigForHost(hosts[0])
+				if err != nil {
+					return err
+				}
+			}
+			if user == "" {
+				user = renderCfg.Target.ServiceUser
+			}
+			if deployBin == "" {
+				deployBin = renderCfg.Target.DeployBin
+			}
+			if configPathOpt == "" && renderCfg.Target.RemoteDir != "" {
+				configPathOpt = strings.TrimRight(renderCfg.Target.RemoteDir, "/") + "/laravel-deploy.yaml"
+			}
+			fmt.Fprint(cmd.OutOrStdout(), remote.RenderSystemdUnit(renderCfg, remote.SystemdOptions{
+				DeployBin:  deployBin,
+				ConfigPath: configPathOpt,
+				User:       user,
+			}))
+			return nil
+		},
+	}
+	addRemoteFlags(cmd, &target, &host, false)
+	cmd.Flags().StringVar(&user, "user", "", "覆盖 systemd 运行用户")
+	cmd.Flags().StringVar(&deployBin, "deploy-bin", "", "覆盖 laravel-deploy 可执行文件路径")
+	cmd.Flags().StringVar(&configPathOpt, "config-path", "", "覆盖 unit 中使用的 laravel-deploy.yaml 路径")
+	return cmd
+}
+
+func newInstallCmd(cfgPath *string) *cobra.Command {
+	var user, deployBin string
+
+	cmd := &cobra.Command{
+		Use:     "install",
+		GroupID: "remote",
+		Short:   "在本机 Linux 写入并启用 systemd unit",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.Load(*cfgPath)
+			if err != nil {
+				return err
+			}
+			if deployBin == "" {
+				deployBin, err = os.Executable()
+				if err != nil {
+					return err
+				}
+			}
+			unitPath, err := remote.InstallLocalSystemdUnit(cfg, remote.SystemdOptions{
+				DeployBin:  deployBin,
+				ConfigPath: *cfgPath,
+				User:       user,
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "已安装并启用 systemd 服务: %s\n", unitPath)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&user, "user", "", "systemd 服务运行用户")
+	cmd.Flags().StringVar(&deployBin, "deploy-bin", "", "laravel-deploy 二进制路径")
+	return cmd
 }
 
 func printStatusTable(w io.Writer, st daemon.StatusResponse) {
@@ -582,11 +614,13 @@ func printStatusTable(w io.Writer, st daemon.StatusResponse) {
 		} else {
 			fmt.Fprintf(w, "服务 %s (mode=%s):\n", name, svc.Mode)
 		}
+		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 		for _, inst := range svc.Instances {
-			rssMB := float64(inst.RSSBytes) / (1024 * 1024)
-			fmt.Fprintf(w, "  - %-14s state=%-9s pid=%-7d port=%-5d inflight=%-4d rss=%.1fMiB release=%s\n",
-				inst.ID, inst.State, inst.PID, inst.Port, inst.InFlight, rssMB, inst.ReleaseID)
+			rssStr := humanize.IBytes(uint64(max(0, inst.RSSBytes)))
+			fmt.Fprintf(tw, "  - %s\tstate=%s\tpid=%d\tport=%d\tinflight=%d\trss=%s\trelease=%s\n",
+				inst.ID, inst.State, inst.PID, inst.Port, inst.InFlight, rssStr, inst.ReleaseID)
 		}
+		_ = tw.Flush()
 	}
 
 	if len(st.History) > 0 {
@@ -596,49 +630,4 @@ func printStatusTable(w io.Writer, st daemon.StatusResponse) {
 			fmt.Fprintf(w, "  - %s (%s)\n", rec.ReleaseID, rec.DeployedAt.Format("2006-01-02 15:04:05"))
 		}
 	}
-}
-
-func newFlagSet(name string, stderr io.Writer) *flag.FlagSet {
-	fs := flag.NewFlagSet("laravel-deploy "+name, flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	return fs
-}
-
-func printUsage(w io.Writer) {
-	fmt.Fprint(w, `laravel-deploy — 面向 Laravel Go / Rust / PHP (FrankenPHP Octane) 的单机与多机零停机部署工具
-
-用法:
-  laravel-deploy <command> [options]
-
-核心命令:
-  pack       [-c laravel-deploy.yaml] [-o out.pkg] [--skip-build] [--git-hash HASH]
-             构建并打包应用二进制与静态资源为单文件 .pkg
-  serve      [-c laravel-deploy.yaml]
-             启动前台守护进程（内置 HTTP 反代、整分调度、崩溃自愈与内存/CPU 限制）
-  reload     [-c laravel-deploy.yaml] [-t target] [--host name] [--package path] [--ref ref]
-             加载新应用包或 Git 引用并按 rollout 编排零停机热切换
-  rollback   [-c laravel-deploy.yaml] [-t target] [--host name] [--release id]
-             零停机回滚至指定或上一历史版本
-  status     [-c laravel-deploy.yaml] [-t target] [--host name] [--json]
-             查看守护进程、服务实例、调度任务与活跃连接状态
-  exec       [-c laravel-deploy.yaml] [-t target] [--host name] [--release id] -- <args...>
-             在当前或指定版本目录与环境变量下运行子命令
-  run        [task] [-c laravel-deploy.yaml] [-t target] [--host name]
-             列出或执行 laravel-deploy.yaml 中声明的命名任务
-
-部署与系统集成:
-  init       -t <target> [-c laravel-deploy.yaml] [--host name] [--deploy-bin path]
-             初始化单机或多机节点目录、安装守护进程并启用 systemd 服务
-  deploy     -t <target> [-c laravel-deploy.yaml] [--host name] [--package path] [--ref ref] [--skip-build]
-             严格按 hosts 顺序零停机滚动发布（package 源本地构建一次，git 源远程隔离构建）
-  restart    -t <target> [-c laravel-deploy.yaml] [--host name]
-             重启远程主机上的 systemd 托管服务
-  logs       -t <target> [-c laravel-deploy.yaml] [--host name] [-f] [-n 100]
-             通过 journalctl 查看远程 systemd 日志
-  render     [-c laravel-deploy.yaml] [-t target] [--host name] [--systemd]
-             输出 systemd unit 配置模板
-  install    [-c laravel-deploy.yaml] [--user name] [--deploy-bin path]
-             在本机 Linux 写入并启用 systemd unit
-  version    输出版本号
-`)
 }

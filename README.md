@@ -72,7 +72,8 @@ laravel-deploy rollback -t prod [--host web-1]
 laravel-deploy logs -t prod [--host worker-1] -f -n 200
 laravel-deploy exec -t prod [--host web-1] -- route:list
 laravel-deploy run migrate -t prod [--host web-1]
-laravel-deploy render -t prod --systemd
+laravel-deploy render -t prod
+laravel-deploy completion zsh
 ```
 
 ## 平台支持

@@ -9,6 +9,9 @@ import (
 	"os/exec"
 	"sync"
 	"syscall"
+
+	gops "github.com/shirou/gopsutil/v4/process"
+	"golang.org/x/sys/unix"
 )
 
 type unixProcess struct {
@@ -37,7 +40,7 @@ func StartOSProcess(opts StartOptions) (OSProcess, error) {
 
 	pid := cmd.Process.Pid
 	if opts.Nice != 0 {
-		if err := syscall.Setpriority(syscall.PRIO_PROCESS, pid, opts.Nice); err != nil {
+		if err := unix.Setpriority(unix.PRIO_PROCESS, pid, opts.Nice); err != nil {
 			slog.Warn("process: set priority failed", "pid", pid, "nice", opts.Nice, "error", err)
 		}
 	}
@@ -55,16 +58,16 @@ func (p *unixProcess) PID() int {
 }
 
 func (p *unixProcess) GracefulStop() error {
-	err := syscall.Kill(-p.pid, syscall.SIGTERM)
-	if errors.Is(err, syscall.ESRCH) {
+	err := unix.Kill(-p.pid, unix.SIGTERM)
+	if errors.Is(err, unix.ESRCH) {
 		return nil
 	}
 	return err
 }
 
 func (p *unixProcess) ForceKill() error {
-	err := syscall.Kill(-p.pid, syscall.SIGKILL)
-	if errors.Is(err, syscall.ESRCH) {
+	err := unix.Kill(-p.pid, unix.SIGKILL)
+	if errors.Is(err, unix.ESRCH) {
 		return nil
 	}
 	return err
@@ -83,4 +86,37 @@ func (p *unixProcess) RSSBytes() (int64, error) {
 
 func (p *unixProcess) Close() error {
 	return cleanupOSLimits(p.limits)
+}
+
+// readProcessGroupRSS 通过 gopsutil 汇总同进程组内全部进程的 RSS 内存占用。
+func readProcessGroupRSS(pid int) (int64, error) {
+	procs, err := gops.Processes()
+	if err == nil {
+		var total int64
+		for _, proc := range procs {
+			memberPID := int(proc.Pid)
+			if memberPID != pid {
+				pgid, pgErr := unix.Getpgid(memberPID)
+				if pgErr != nil || pgid != pid {
+					continue
+				}
+			}
+			if mem, memErr := proc.MemoryInfo(); memErr == nil && mem != nil {
+				total += int64(mem.RSS)
+			}
+		}
+		if total > 0 {
+			return total, nil
+		}
+	}
+
+	single, err := gops.NewProcess(int32(pid))
+	if err != nil {
+		return 0, fmt.Errorf("process: lookup pid %d: %w", pid, err)
+	}
+	mem, err := single.MemoryInfo()
+	if err != nil {
+		return 0, fmt.Errorf("process: read memory for pid %d: %w", pid, err)
+	}
+	return int64(mem.RSS), nil
 }

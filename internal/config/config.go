@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"gopkg.in/yaml.v3"
 )
 
@@ -93,47 +94,20 @@ func (b ByteSize) MarshalYAML() (any, error) {
 	}
 }
 
-// ParseByteSize 解析字节数或带单位字符串（支持 B/K/KB/KiB/M/MB/MiB/G/GB/GiB）。
+// ParseByteSize 解析字节数或带单位字符串（支持 SI/IEC 单位，如 512MB、1GiB）。
 func ParseByteSize(raw string) (ByteSize, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0, errors.New("byte size cannot be empty")
 	}
-	idx := 0
-	for idx < len(s) && (s[idx] >= '0' && s[idx] <= '9') {
-		idx++
-	}
-	if idx == 0 {
-		return 0, fmt.Errorf("invalid byte size %q", raw)
-	}
-	num, err := strconv.ParseInt(s[:idx], 10, 64)
+	v, err := humanize.ParseBytes(s)
 	if err != nil {
 		return 0, fmt.Errorf("invalid byte size %q: %w", raw, err)
 	}
-	unit := strings.ToUpper(strings.TrimSpace(s[idx:]))
-	var mult int64
-	switch unit {
-	case "", "B":
-		mult = 1
-	case "K", "KB":
-		mult = 1000
-	case "KIB":
-		mult = 1024
-	case "M", "MB":
-		mult = 1000 * 1000
-	case "MIB":
-		mult = 1024 * 1024
-	case "G", "GB":
-		mult = 1000 * 1000 * 1000
-	case "GIB":
-		mult = 1024 * 1024 * 1024
-	default:
-		return 0, fmt.Errorf("unsupported byte size unit %q in %q", unit, raw)
-	}
-	if num > math.MaxInt64/mult {
+	if v > math.MaxInt64 {
 		return 0, fmt.Errorf("byte size %q overflows int64", raw)
 	}
-	return ByteSize(num * mult), nil
+	return ByteSize(v), nil
 }
 
 // Config 定义单个应用的声明式 laravel-deploy 配置。

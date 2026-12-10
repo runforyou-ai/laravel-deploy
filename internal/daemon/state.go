@@ -1,12 +1,15 @@
 package daemon
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/natefinch/atomic"
 )
 
 const maxStateHistory = 20
@@ -53,9 +56,6 @@ func loadState(path string) (*State, error) {
 }
 
 func saveState(path string, st *State) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
@@ -101,9 +101,6 @@ func LoadAdminInfo(path string) (AdminInfo, error) {
 }
 
 func saveAdminInfo(path string, info AdminInfo) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(info, "", "  ")
 	if err != nil {
 		return err
@@ -112,13 +109,11 @@ func saveAdminInfo(path string, info AdminInfo) error {
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), time.Now().UnixNano())
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	if err := atomic.WriteFile(path, bytes.NewReader(data)); err != nil {
 		return err
 	}
-	return nil
+	return os.Chmod(path, perm)
 }

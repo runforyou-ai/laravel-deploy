@@ -3,20 +3,19 @@
 package process
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"math"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
-	"unsafe"
-)
+	"time"
 
-const clockMonotonic = 1
+	sddaemon "github.com/coreos/go-systemd/v22/daemon"
+)
 
 var cgroupMu sync.Mutex
 
@@ -153,116 +152,49 @@ func readRSSBytes(pid int, limits *osLimitsHandle) (int64, error) {
 			}
 		}
 	}
-
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return readSingleProcRSS(pid)
-	}
-
-	pageSize := int64(os.Getpagesize())
-	var total int64
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		memberPID, err := strconv.Atoi(entry.Name())
-		if err != nil {
-			continue
-		}
-		if memberPID != pid {
-			pgrp, err := readProcPGRP(memberPID)
-			if err != nil || pgrp != pid {
-				continue
-			}
-		}
-		if rss, err := readProcStatmRSS(memberPID, pageSize); err == nil {
-			total += rss
-		}
-	}
-	if total == 0 {
-		return readSingleProcRSS(pid)
-	}
-	return total, nil
-}
-
-func readSingleProcRSS(pid int) (int64, error) {
-	return readProcStatmRSS(pid, int64(os.Getpagesize()))
-}
-
-func readProcStatmRSS(pid int, pageSize int64) (int64, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", pid))
-	if err != nil {
-		return 0, err
-	}
-	fields := strings.Fields(string(data))
-	if len(fields) < 2 {
-		return 0, fmt.Errorf("unexpected /proc/%d/statm format", pid)
-	}
-	pages, err := strconv.ParseInt(fields[1], 10, 64)
-	if err != nil {
-		return 0, err
-	}
-	return pages * pageSize, nil
-}
-
-func readProcPGRP(pid int) (int, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		return 0, err
-	}
-	raw := string(data)
-	idx := strings.LastIndexByte(raw, ')')
-	if idx < 0 || idx+1 >= len(raw) {
-		return 0, fmt.Errorf("unexpected /proc/%d/stat format", pid)
-	}
-	fields := strings.Fields(raw[idx+1:])
-	if len(fields) < 3 {
-		return 0, fmt.Errorf("unexpected /proc/%d/stat fields", pid)
-	}
-	return strconv.Atoi(fields[2])
+	return readProcessGroupRSS(pid)
 }
 
 // NotifyReady 向 systemd 上报服务就绪状态。
 func NotifyReady() error {
-	return sdNotify("READY=1")
-}
-
-// NotifyReloading 向 systemd 上报服务正在执行热重载（附带 MONOTONIC_USEC 以满足 systemd 253+ 协议）。
-func NotifyReloading() error {
-	usec, err := monotonicMicros()
-	if err != nil {
-		return sdNotify("RELOADING=1")
-	}
-	return sdNotify(fmt.Sprintf("RELOADING=1\nMONOTONIC_USEC=%d", usec))
-}
-
-func monotonicMicros() (int64, error) {
-	var ts struct {
-		Sec  int64
-		Nsec int64
-	}
-	_, _, errno := syscall.Syscall(syscall.SYS_CLOCK_GETTIME, clockMonotonic, uintptr(unsafe.Pointer(&ts)), 0)
-	if errno != 0 {
-		return 0, errno
-	}
-	return ts.Sec*1_000_000 + ts.Nsec/1_000, nil
-}
-
-// NotifyStopping 向 systemd 上报服务正在执行优雅停机。
-func NotifyStopping() error {
-	return sdNotify("STOPPING=1")
-}
-
-func sdNotify(state string) error {
-	sock := os.Getenv("NOTIFY_SOCKET")
-	if sock == "" {
-		return nil
-	}
-	conn, err := net.Dial("unixgram", sock)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	_, err = conn.Write([]byte(state + "\n"))
+	_, err := sddaemon.SdNotify(false, sddaemon.SdNotifyReady)
 	return err
+}
+
+// NotifyReloading 向 systemd 上报服务热重载状态并附带单调时钟微秒时间戳。
+func NotifyReloading() error {
+	state := sddaemon.SdNotifyReloading
+	if mono := sddaemon.SdNotifyMonotonicUsec(); mono != "" {
+		state += "\n" + mono
+	}
+	_, err := sddaemon.SdNotify(false, state)
+	return err
+}
+
+// NotifyStopping 向 systemd 上报服务停机状态。
+func NotifyStopping() error {
+	_, err := sddaemon.SdNotify(false, sddaemon.SdNotifyStopping)
+	return err
+}
+
+// StartWatchdog 按 systemd WatchdogSec 的一半间隔定期发送存活心跳。
+func StartWatchdog(ctx context.Context) {
+	interval, err := sddaemon.SdWatchdogEnabled(false)
+	if err != nil || interval <= 0 {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(max(time.Second, interval/2))
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := sddaemon.SdNotify(false, sddaemon.SdNotifyWatchdog); err != nil {
+					slog.Warn("process: sd_notify WATCHDOG failed", "error", err)
+				}
+			}
+		}
+	}()
 }

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cenkalti/backoff/v5"
 	"github.com/runforyou-ai/laravel-deploy/internal/config"
 	"github.com/runforyou-ai/laravel-deploy/internal/project"
 )
@@ -426,14 +427,21 @@ func (s *Supervisor) monitorInstance(inst *Instance, svc config.ServiceConfig) {
 		return
 	}
 
-	var backoff time.Duration
+	retryBackoff := backoff.NewExponentialBackOff()
+	retryBackoff.InitialInterval = 500 * time.Millisecond
+	retryBackoff.Multiplier = 2.0
+	retryBackoff.MaxInterval = 30 * time.Second
+	retryBackoff.RandomizationFactor = 0.2
+	retryBackoff.Reset()
+
+	var waitNext time.Duration
 	switch {
 	case inst.WaitErr == nil:
 		if time.Since(inst.StartedAt) < max(5*time.Second, svc.MinReady.Std()) {
-			backoff = 500 * time.Millisecond
+			waitNext = retryBackoff.NextBackOff()
 		}
 	case time.Since(inst.StartedAt) < 60*time.Second:
-		backoff = 500 * time.Millisecond
+		waitNext = retryBackoff.NextBackOff()
 	}
 
 	currentID := inst.ID
@@ -444,8 +452,8 @@ func (s *Supervisor) monitorInstance(inst *Instance, svc config.ServiceConfig) {
 	}
 
 	for !s.shuttingDown.Load() {
-		if backoff > 0 {
-			timer := time.NewTimer(backoff)
+		if waitNext > 0 {
+			timer := time.NewTimer(waitNext)
 			select {
 			case <-timer.C:
 			case <-s.stopCh:
@@ -467,11 +475,7 @@ func (s *Supervisor) monitorInstance(inst *Instance, svc config.ServiceConfig) {
 		cancel()
 		if err != nil {
 			slog.Warn("process: restart failed, backing off", "service", inst.Service, "error", err)
-			if backoff == 0 {
-				backoff = 500 * time.Millisecond
-			} else {
-				backoff = min(backoff*2, 30*time.Second)
-			}
+			waitNext = retryBackoff.NextBackOff()
 			continue
 		}
 

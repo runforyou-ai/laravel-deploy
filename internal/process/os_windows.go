@@ -2,7 +2,10 @@
 
 package process
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
 // ErrWindowsNotImplemented 表示 Windows 平台暂未实现子进程托管。
 var ErrWindowsNotImplemented = errors.New("process: windows runtime is not implemented")
@@ -20,3 +23,6 @@ func NotifyReloading() error { return nil }
 
 // NotifyStopping 在 Windows 上为空操作。
 func NotifyStopping() error { return nil }
+
+// StartWatchdog 在 Windows 上为空操作。
+func StartWatchdog(context.Context) {}

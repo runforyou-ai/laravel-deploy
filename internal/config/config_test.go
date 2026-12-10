@@ -72,6 +72,9 @@ tasks:
 	if len(cfg.Services["queue-high"].RestartCommand) != 1 || cfg.Services["queue-high"].RestartCommand[0] != "queue:restart" {
 		t.Fatalf("unexpected restart_command: %+v", cfg.Services["queue-high"].RestartCommand)
 	}
+	if size, err := ParseByteSize("1.5GiB"); err != nil || int64(size) != 1610612736 {
+		t.Fatalf("unexpected ParseByteSize(1.5GiB): size=%d err=%v", size, err)
+	}
 }
 
 func TestLoadPHPGitAndRustConfigs(t *testing.T) {

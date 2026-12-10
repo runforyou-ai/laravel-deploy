@@ -51,6 +51,7 @@ func RenderSystemdUnit(cfg *config.Config, opt SystemdOptions) string {
 	fmt.Fprintf(&b, "ExecReload=%s reload -c %s\n", deployBin, configPath)
 	fmt.Fprintf(&b, "Restart=always\n")
 	fmt.Fprintf(&b, "RestartSec=2s\n")
+	fmt.Fprintf(&b, "WatchdogSec=30s\n")
 	fmt.Fprintf(&b, "TimeoutStopSec=%ds\n", stopTimeout)
 	fmt.Fprintf(&b, "KillMode=mixed\n")
 	fmt.Fprintf(&b, "OOMScoreAdjust=-500\n")

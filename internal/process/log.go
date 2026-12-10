@@ -2,20 +2,22 @@ package process
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sync"
+
+	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 const (
-	rotatingLogMaxBytes = 20 * 1024 * 1024
-	rotatingLogMaxFiles = 3
+	rotatingLogMaxMB   = 20
+	rotatingLogBackups = 3
+	rotatingLogMaxDays = 14
 )
 
-// LogManager 管理各服务的前缀日志输出与按文件大小滚动写入句柄。
+// LogManager 管理各服务的前缀日志输出与基于 lumberjack 的滚动写入句柄。
 type LogManager struct {
 	dataDir string
 
@@ -50,13 +52,19 @@ func (m *LogManager) Targets(svcName, logFile, releaseID string) (io.Writer, io.
 		if !filepath.IsAbs(logPath) {
 			logPath = filepath.Join(m.dataDir, logPath)
 		}
-		rw, err := newRotatingFileWriter(logPath, rotatingLogMaxBytes, rotatingLogMaxFiles)
-		if err != nil {
+		if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
 			m.mu.Unlock()
-			return nil, nil, nil, fmt.Errorf("process: open log file %s: %w", logPath, err)
+			return nil, nil, nil, fmt.Errorf("process: create log dir for %s: %w", logPath, err)
 		}
-		m.writers[svcName] = rw
-		writer = rw
+		lj := &lumberjack.Logger{
+			Filename:   logPath,
+			MaxSize:    rotatingLogMaxMB,
+			MaxBackups: rotatingLogBackups,
+			MaxAge:     rotatingLogMaxDays,
+			Compress:   true,
+		}
+		m.writers[svcName] = lj
+		writer = lj
 	}
 	m.mu.Unlock()
 
@@ -77,83 +85,6 @@ func (m *LogManager) CloseAll() {
 		_ = c.Close()
 		delete(m.writers, name)
 	}
-}
-
-type rotatingFileWriter struct {
-	mu       sync.Mutex
-	path     string
-	maxBytes int64
-	maxFiles int
-	file     *os.File
-	size     int64
-}
-
-func newRotatingFileWriter(path string, maxBytes int64, maxFiles int) (*rotatingFileWriter, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return nil, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return &rotatingFileWriter{
-		path:     path,
-		maxBytes: maxBytes,
-		maxFiles: maxFiles,
-		file:     f,
-		size:     info.Size(),
-	}, nil
-}
-
-func (w *rotatingFileWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if w.size+int64(len(p)) > w.maxBytes && w.size > 0 {
-		if err := w.rotate(); err != nil {
-			return 0, err
-		}
-	}
-	n, err := w.file.Write(p)
-	w.size += int64(n)
-	return n, err
-}
-
-func (w *rotatingFileWriter) rotate() error {
-	if err := w.file.Close(); err != nil {
-		return err
-	}
-	for i := w.maxFiles - 1; i >= 1; i-- {
-		src := fmt.Sprintf("%s.%d", w.path, i)
-		dst := fmt.Sprintf("%s.%d", w.path, i+1)
-		_ = os.Rename(src, dst)
-	}
-	if err := os.Rename(w.path, w.path+".1"); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	w.file = f
-	w.size = 0
-	return nil
-}
-
-func (w *rotatingFileWriter) Close() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.file == nil {
-		return nil
-	}
-	err := w.file.Close()
-	w.file = nil
-	return err
 }
 
 type prefixedLineWriter struct {

@@ -139,7 +139,7 @@ func TestRenderSystemdUnit(t *testing.T) {
 		User:       "appuser",
 	})
 	// MaxShutdownTimeout 为 schedule 的 5m，加 15s 为 315s。
-	for _, want := range []string{"Type=notify", "Delegate=yes", "OOMScoreAdjust=-500", "TimeoutStopSec=315s", "User=appuser", "ExecReload=/usr/local/bin/laravel-deploy reload -c /srv/apps/demo-app/laravel-deploy.yaml"} {
+	for _, want := range []string{"Type=notify", "WatchdogSec=30s", "Delegate=yes", "OOMScoreAdjust=-500", "TimeoutStopSec=315s", "User=appuser", "ExecReload=/usr/local/bin/laravel-deploy reload -c /srv/apps/demo-app/laravel-deploy.yaml"} {
 		if !strings.Contains(unit, want) {
 			t.Fatalf("systemd unit missing %q:\n%s", want, unit)
 		}

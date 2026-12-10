@@ -137,6 +137,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if err := process.NotifyReady(); err != nil {
 		slog.Warn("daemon: sd_notify READY failed", "error", err)
 	}
+	process.StartWatchdog(ctx)
 	slog.Info("daemon: running", "app", d.cfg.App, "runtime", d.cfg.Runtime, "source", d.cfg.Source, "admin", adminLn.Addr().String())
 
 	<-ctx.Done()
