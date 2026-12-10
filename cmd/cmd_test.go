@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/runforyou-ai/laravel-deploy/internal/config"
 )
 
 func TestCobraCLIHelpVersionRenderMixedFlagsAndErrors(t *testing.T) {
@@ -171,5 +174,59 @@ hosts:
 	errBuf.Reset()
 	if code := ExecuteArgs([]string{"completion", "zsh"}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "laravel-deploy") {
 		t.Fatalf("completion zsh failed: code=%d err=%q", code, errBuf.String())
+	}
+
+	// 验证 deploy 多目标参数解析与冲突校验。
+	out.Reset()
+	errBuf.Reset()
+	if code := ExecuteArgs([]string{"deploy", "-c", cfgPath, "--all", "-t", "prod"}, &out, &errBuf); code == 0 {
+		t.Fatal("expected deploy --all with -t to fail")
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := ExecuteArgs([]string{"deploy", "-c", cfgPath, "-t", "prod,staging", "--host", "web-1"}, &out, &errBuf); code == 0 {
+		t.Fatal("expected multi-target deploy with --host to fail")
+	}
+
+	// 验证同项目双实例配置覆盖不同 app 与 listen 地址后生成独立 systemd unit。
+	for _, tc := range []struct {
+		target string
+		app    string
+		listen string
+	}{
+		{target: "site-a", app: "demo-a", listen: "127.0.0.1:8081"},
+		{target: "site-b", app: "demo-b", listen: "127.0.0.1:8082"},
+	} {
+		tDir := filepath.Join(dir, "deploy", "targets", tc.target)
+		if err := os.MkdirAll(tDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		tYAML := "app: " + tc.app + "\nhost: deploy@10.0.0.11\nremote_dir: /srv/apps/" + tc.app + "\noverrides:\n  web:\n    listen: " + tc.listen + "\n"
+		if err := os.WriteFile(filepath.Join(tDir, "laravel-deploy.yaml"), []byte(tYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		if code := ExecuteArgs([]string{"render", "-c", cfgPath, "-t", tc.target}, &out, &errBuf); code != 0 {
+			t.Fatalf("render %s failed: code=%d err=%s", tc.target, code, errBuf.String())
+		}
+		unitOut := out.String()
+		for _, want := range []string{"Description=" + tc.app, "ExecStart=/usr/local/bin/laravel-deploy serve -c /srv/apps/" + tc.app + "/laravel-deploy.yaml"} {
+			if !strings.Contains(unitOut, want) {
+				t.Fatalf("render %s missing %q:\n%s", tc.target, want, unitOut)
+			}
+		}
+	}
+
+	baseCfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := resolveDeployTargets(baseCfg, "site-b, site-a, site-b", false); err != nil || !slices.Equal(got, []string{"site-b", "site-a"}) {
+		t.Fatalf("resolveDeployTargets comma list = (%v, %v)", got, err)
+	}
+	if got, err := resolveDeployTargets(baseCfg, "", true); err != nil || !slices.Equal(got, []string{"prod", "site-a", "site-b", "staging"}) {
+		t.Fatalf("resolveDeployTargets --all = (%v, %v)", got, err)
 	}
 }

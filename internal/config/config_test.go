@@ -386,3 +386,128 @@ func TestTargetDiscoveryAndInference(t *testing.T) {
 		t.Fatalf("expected explicit override prod, got (%q, %v)", got, err)
 	}
 }
+
+func TestTargetAppAndGitBranchOverride(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "laravel-deploy.yaml")
+	baseYAML := `app: shop
+runtime: go
+source: package
+services:
+  web:
+    mode: web
+    listen: 127.0.0.1:8080
+`
+	if err := os.WriteFile(cfgPath, []byte(baseYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	siteADir := filepath.Join(dir, "deploy", "targets", "site-a")
+	siteBDir := filepath.Join(dir, "deploy", "targets", "site-b")
+	for _, p := range []string{siteADir, siteBDir} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(siteADir, "laravel-deploy.yaml"), []byte(`app: shop-site-a
+host: deploy@10.0.0.11
+remote_dir: /srv/apps/shop-site-a
+overrides:
+  web:
+    listen: 127.0.0.1:8081
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(siteBDir, "laravel-deploy.yaml"), []byte(`app: shop-site-b
+host: deploy@10.0.0.11
+remote_dir: /srv/apps/shop-site-b
+overrides:
+  web:
+    listen: 127.0.0.1:8082
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgA, err := LoadWithTarget(cfgPath, "site-a")
+	if err != nil {
+		t.Fatalf("LoadWithTarget site-a failed: %v", err)
+	}
+	cfgB, err := LoadWithTarget(cfgPath, "site-b")
+	if err != nil {
+		t.Fatalf("LoadWithTarget site-b failed: %v", err)
+	}
+
+	if cfgA.App != "shop-site-a" || filepath.Base(cfgA.PackagePath) != "shop-site-a.pkg" || cfgA.Services["web"].Listen != "127.0.0.1:8081" {
+		t.Fatalf("unexpected site-a config: %+v", cfgA)
+	}
+	if cfgB.App != "shop-site-b" || filepath.Base(cfgB.PackagePath) != "shop-site-b.pkg" || cfgB.Services["web"].Listen != "127.0.0.1:8082" {
+		t.Fatalf("unexpected site-b config: %+v", cfgB)
+	}
+
+	remoteA, err := cfgA.RenderRemoteYAML("/srv/apps/shop-site-a", true)
+	if err != nil || !strings.Contains(string(remoteA), "shop-site-a.pkg") || !strings.Contains(string(remoteA), "shop-site-a.env") {
+		t.Fatalf("unexpected remote YAML A:\n%s\nerr=%v", remoteA, err)
+	}
+	remoteB, err := cfgB.RenderRemoteYAML("/srv/apps/shop-site-b", true)
+	if err != nil || !strings.Contains(string(remoteB), "shop-site-b.pkg") || !strings.Contains(string(remoteB), "shop-site-b.env") {
+		t.Fatalf("unexpected remote YAML B:\n%s\nerr=%v", remoteB, err)
+	}
+
+	// 非法 target.app 名称应被校验拒绝。
+	badDir := filepath.Join(dir, "deploy", "targets", "bad-app")
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, "laravel-deploy.yaml"), []byte("app: InvalidApp\nhost: deploy@10.0.0.11\nremote_dir: /srv/apps/bad\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadWithTarget(cfgPath, "bad-app"); err == nil {
+		t.Fatal("expected invalid target.app error")
+	}
+
+	// source=package 时设置 git_branch 应报错。
+	badBranchDir := filepath.Join(dir, "deploy", "targets", "bad-branch")
+	if err := os.MkdirAll(badBranchDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badBranchDir, "laravel-deploy.yaml"), []byte("git_branch: release\nhost: deploy@10.0.0.11\nremote_dir: /srv/apps/bad\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadWithTarget(cfgPath, "bad-branch"); err == nil {
+		t.Fatal("expected git_branch error on package source")
+	}
+
+	// source=git 时支持 target.git_branch 覆盖。
+	gitCfgPath := filepath.Join(dir, "git.laravel-deploy.yaml")
+	gitYAML := `app: shop-php
+runtime: php
+source: git
+executable: /usr/local/bin/frankenphp
+git:
+  url: git@github.com:acme/shop.git
+  branch: main
+services:
+  web:
+    mode: web
+    command: ["php-cli", "artisan", "octane:frankenphp", "--host={{host}}", "--port={{port}}"]
+    listen: 127.0.0.1:8080
+`
+	if err := os.WriteFile(gitCfgPath, []byte(gitYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	phpBranchDir := filepath.Join(dir, "deploy", "targets", "site-canary")
+	if err := os.MkdirAll(phpBranchDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(phpBranchDir, "laravel-deploy.yaml"), []byte("app: shop-canary\ngit_branch: canary\nhost: deploy@10.0.0.11\nremote_dir: /srv/apps/shop-canary\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCfg, err := LoadWithTarget(gitCfgPath, "site-canary")
+	if err != nil {
+		t.Fatalf("LoadWithTarget site-canary failed: %v", err)
+	}
+	if gitCfg.App != "shop-canary" || gitCfg.Git.Branch != "canary" {
+		t.Fatalf("unexpected git override config: app=%q branch=%q", gitCfg.App, gitCfg.Git.Branch)
+	}
+}

@@ -232,6 +232,46 @@ hosts:
 
 执行 `deploy` 时，`laravel-deploy` 严格按照 `hosts` 声明的顺序逐台滚动推进，并自动按节点分配的 `services` 裁剪发送到各机器的配置内容与 `rollout` 步骤。借助 `--host <name>` 参数可以对单个指定节点独立执行发布、状态查询、日志跟踪或版本回滚。
 
+### 同一项目部署多套实例
+
+同一份代码需要以不同域名、配置与数据库对外提供多套独立实例时，可在 `deploy/targets/` 下分别创建对应目标（例如 `site-a` 与 `site-b`）并各自维护 `.env`：
+
+```yaml
+# deploy/targets/site-a/laravel-deploy.yaml
+app: my-app-site-a
+host: deploy@10.0.0.11
+remote_dir: /srv/apps/my-app-site-a
+service_user: my-app-site-a
+use_sudo: true
+env_file: .env
+overrides:
+  web:
+    listen: 127.0.0.1:8081
+```
+
+```yaml
+# deploy/targets/site-b/laravel-deploy.yaml
+app: my-app-site-b
+host: deploy@10.0.0.11
+remote_dir: /srv/apps/my-app-site-b
+service_user: my-app-site-b
+use_sudo: true
+env_file: .env
+overrides:
+  web:
+    listen: 127.0.0.1:8082
+```
+
+当多套实例部署在同一台 Ubuntu 主机时，通过目标文件内的 `app` 覆盖各自的 `systemd` unit 名称，并配置独立的 `remote_dir`、`service_user` 与 `overrides.web.listen`，即可由上游反向代理按域名分流到各自监听端口；在 `source: git` 模式下也可设置 `git_branch` 为不同实例指定默认跟踪分支。
+
+发布与日常运维按目标名隔离操作，同时支持逗号列表或 `--all` 顺次发布多套实例（`source: package` 模式下本机仅构建打包一次并复用到全部目标）：
+
+```shell
+laravel-deploy deploy -t site-a
+laravel-deploy deploy -t site-a,site-b
+laravel-deploy deploy --all
+```
+
 ### 资源限制、内存自愈与 systemd 集成
 
 在 Ubuntu 宿主机上，`laravel-deploy` 直接写入 `cgroup v2` 子组为不同服务实施硬性资源隔离：`memory_limit` 写入 `memory.max`，`cpu_cores` 换算为 `cpu.max` 配额。同时支持按服务配置 `nice` 调度优先级与 `oom_score_adj`（守护进程保持 `OOMScoreAdjust=-500`，子进程默认 `0`）。
@@ -250,7 +290,7 @@ laravel-deploy setup [-y] [--force]
 laravel-deploy doctor [-t prod] [--host web-1] [--json]
 laravel-deploy env push [-t prod] [--host web-1] [-f .env.prod]
 laravel-deploy env pull [-t prod] [--host web-1] [-o -]
-laravel-deploy deploy [-t prod] [--host web-2] [--package app.pkg] [--ref v1.2.3] [--skip-build]
+laravel-deploy deploy [-t prod | -t site-a,site-b | --all] [--host web-2] [--package app.pkg] [--ref v1.2.3] [--skip-build]
 laravel-deploy init [-t prod] [--upgrade-deploy]
 laravel-deploy status [-t prod] [--host web-1] [--json]
 laravel-deploy logs [-t prod] [--host worker-1] -f -n 200
@@ -307,3 +347,4 @@ go install github.com/runforyou-ai/laravel-deploy@latest
 - [examples/laravel-rust](examples/laravel-rust) — Laravel Rust 单机配置与目标服务器配置
 - [examples/laravel-php-frankenphp](examples/laravel-php-frankenphp) — Laravel PHP（FrankenPHP + Octane）Git 构建与多副本配置
 - [examples/multi-server](examples/multi-server) — 多服务器角色拓扑与按节点覆写配置
+- [examples/multi-instance](examples/multi-instance) — 同项目同机部署多套独立实例配置示例

@@ -186,19 +186,23 @@ func (d *Deployer) Deploy(ctx context.Context, cfg *config.Config, opts DeployOp
 	var meta project.PackageMeta
 	pkgPath := opts.PackagePath
 	if cfg.Source == config.SourcePackage {
-		if err := d.step("本地构建并打包应用产物", func() error {
+		if pkgPath != "" {
 			var err error
-			if pkgPath != "" {
-				meta, err = project.ReadMeta(pkgPath)
-				return err
+			meta, err = project.ReadMeta(pkgPath)
+			if err != nil {
+				return project.PackageMeta{}, err
 			}
-			meta, pkgPath, err = project.BuildAndPack(ctx, cfg, project.BuildPackOptions{
-				GitHash:   opts.GitHash,
-				SkipBuild: opts.SkipBuild,
-			})
-			return err
-		}); err != nil {
-			return project.PackageMeta{}, err
+		} else {
+			if err := d.step("本地构建并打包应用产物", func() error {
+				var err error
+				meta, pkgPath, err = project.BuildAndPack(ctx, cfg, project.BuildPackOptions{
+					GitHash:   opts.GitHash,
+					SkipBuild: opts.SkipBuild,
+				})
+				return err
+			}); err != nil {
+				return project.PackageMeta{}, err
+			}
 		}
 	}
 

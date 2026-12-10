@@ -283,6 +283,8 @@ type HostConfig struct {
 type TargetConfig struct {
 	Name        string                     `yaml:"-"`
 	Dir         string                     `yaml:"-"`
+	App         string                     `yaml:"app,omitempty"`
+	GitBranch   string                     `yaml:"git_branch,omitempty"`
 	Host        string                     `yaml:"host,omitempty"`
 	SSHPort     int                        `yaml:"ssh_port,omitempty"`
 	SSHKey      string                     `yaml:"ssh_key,omitempty"`
@@ -429,6 +431,19 @@ func LoadWithTarget(rootPath, targetName string) (*Config, error) {
 	}
 	target.Name = targetName
 	target.Dir = filepath.Dir(targetPath)
+	origDefaultPkg := filepath.Join(cfg.ConfigDir, cfg.App+".pkg")
+	if appName := strings.TrimSpace(target.App); appName != "" {
+		cfg.App = appName
+		if cfg.PackagePath == origDefaultPkg {
+			cfg.PackagePath = filepath.Join(cfg.ConfigDir, cfg.App+".pkg")
+		}
+	}
+	if branch := strings.TrimSpace(target.GitBranch); branch != "" {
+		if cfg.Source != SourceGit {
+			return nil, fmt.Errorf("target %q git_branch is only supported when source is git", targetName)
+		}
+		cfg.Git.Branch = branch
+	}
 	if target.SSHPort == 0 {
 		target.SSHPort = 22
 	}
