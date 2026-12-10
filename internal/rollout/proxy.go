@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,6 +15,21 @@ import (
 	"sync/atomic"
 	"time"
 )
+
+type dialRetryKey struct{}
+
+const maxDialRetries = 2
+
+type nopCloseReadCloser struct {
+	io.Reader
+}
+
+func (nopCloseReadCloser) Close() error { return nil }
+
+func isDialError(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
 
 // BufferPool 为 httputil.ReverseProxy 提供可复用的 32KB 字节切片缓冲池。
 type BufferPool struct {
@@ -116,6 +132,10 @@ func NewBackend(id, addr string, streaming bool, pool *BufferPool) (*Backend, er
 				slog.Debug("rollout: client canceled request", "backend", id, "path", r.URL.Path)
 				return
 			}
+			if slot, ok := r.Context().Value(dialRetryKey{}).(*error); ok && isDialError(proxyErr) {
+				*slot = proxyErr
+				return
+			}
 			slog.Warn("rollout: backend proxy error", "backend", id, "addr", addr, "path", r.URL.Path, "error", proxyErr)
 			w.WriteHeader(http.StatusBadGateway)
 		},
@@ -169,27 +189,70 @@ func NewRouter() *Router {
 	return &Router{}
 }
 
-// ServeHTTP 选择当前活跃后端并原子登记活跃计数，保证客户端断连时计数器准确归零。
+// ServeHTTP 选择活跃后端并统计在途连接数，在建连失败且无请求体写出时自动切换当前活跃后端重试。
 func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	rt.mu.RLock()
-	var b *Backend
-	if n := len(rt.backends); n > 0 {
-		idx := int((rt.rr.Add(1) - 1) % uint64(n))
-		b = rt.backends[idx]
-		b.wg.Add(1)
-		b.inFlight.Add(1)
-	}
-	rt.mu.RUnlock()
-
+	b := rt.pickBackend("")
 	if b == nil {
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 		return
 	}
+
+	for attempt := 0; attempt <= maxDialRetries; attempt++ {
+		if attempt == maxDialRetries {
+			rt.serveOnBackend(b, w, r)
+			return
+		}
+
+		var dialErr error
+		attemptReq := r.WithContext(context.WithValue(r.Context(), dialRetryKey{}, &dialErr))
+		if r.Body != nil && r.Body != http.NoBody {
+			attemptReq.Body = nopCloseReadCloser{Reader: r.Body}
+		}
+
+		rt.serveOnBackend(b, w, attemptReq)
+		if dialErr == nil {
+			return
+		}
+
+		next := rt.pickBackend(b.ID)
+		if next == nil {
+			slog.Warn("rollout: backend proxy error", "backend", b.ID, "addr", b.Addr, "path", r.URL.Path, "error", dialErr)
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+
+		slog.Info("rollout: retrying request on active backend after dial error",
+			"failed_backend", b.ID, "next_backend", next.ID, "path", r.URL.Path, "attempt", attempt+1, "error", dialErr)
+		b = next
+	}
+}
+
+func (rt *Router) pickBackend(excludeID string) *Backend {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+
+	n := len(rt.backends)
+	if n == 0 {
+		return nil
+	}
+	start := int((rt.rr.Add(1) - 1) % uint64(n))
+	for i := 0; i < n; i++ {
+		cand := rt.backends[(start+i)%n]
+		if excludeID != "" && cand.ID == excludeID {
+			continue
+		}
+		cand.wg.Add(1)
+		cand.inFlight.Add(1)
+		return cand
+	}
+	return nil
+}
+
+func (rt *Router) serveOnBackend(b *Backend, w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		b.inFlight.Add(-1)
 		b.wg.Done()
 	}()
-
 	b.Proxy.ServeHTTP(w, r)
 }
 

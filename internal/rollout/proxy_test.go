@@ -307,3 +307,87 @@ func TestAlignNextMinute(t *testing.T) {
 		t.Fatalf("expected %v, got %v", want, got)
 	}
 }
+
+func TestPreConnectDialFailureRetriesActiveBackend(t *testing.T) {
+	pool := NewBufferPool()
+	srv, err := NewServer("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(context.Background())
+	go srv.Serve()
+
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	deadAddr := strings.TrimPrefix(deadSrv.URL, "http://")
+	deadSrv.Close()
+
+	liveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			payload, _ := io.ReadAll(r.Body)
+			fmt.Fprintf(w, "live:%s", strings.TrimSpace(string(payload)))
+			return
+		}
+		_, _ = io.WriteString(w, "live:get")
+	}))
+	defer liveSrv.Close()
+	liveAddr := strings.TrimPrefix(liveSrv.URL, "http://")
+
+	bDead, err := NewBackend("dead", deadAddr, true, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bLive, err := NewBackend("live", liveAddr, true, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 场景 A：轮询首跳选中 dead，通过 dial 失败后透明切换至 live 完成 GET 与带请求体的 POST。
+	srv.Router.Swap([]*Backend{bDead, bLive})
+	for _, tc := range []struct {
+		method string
+		body   string
+		want   string
+	}{
+		{method: http.MethodGet, want: "live:get"},
+		{method: http.MethodPost, body: "payload-123", want: "live:payload-123"},
+	} {
+		// 对齐轮询起始游标至索引 0（dead）。
+		if srv.Router.rr.Load()%2 != 0 {
+			srv.Router.rr.Add(1)
+		}
+		var req *http.Request
+		if tc.method == http.MethodPost {
+			req, _ = http.NewRequest(http.MethodPost, "http://"+srv.Addr+"/submit", strings.NewReader(tc.body))
+		} else {
+			req, _ = http.NewRequest(http.MethodGet, "http://"+srv.Addr+"/check", nil)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s failed: %v", tc.method, err)
+		}
+		gotBytes, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(gotBytes) != tc.want {
+			t.Fatalf("%s unexpected response: status=%d body=%q want=%q", tc.method, resp.StatusCode, gotBytes, tc.want)
+		}
+	}
+	if bDead.InFlight() != 0 || bLive.InFlight() != 0 {
+		t.Fatalf("expected zero in-flight after retries, got dead=%d live=%d", bDead.InFlight(), bLive.InFlight())
+	}
+
+	// 场景 B：仅存在已关闭后端时返回 502 Bad Gateway 且连接计数归零。
+	srv.Router.Swap([]*Backend{bDead})
+	resp502, err := http.Get("http://" + srv.Addr + "/only-dead")
+	if err != nil {
+		t.Fatalf("GET on dead-only router failed: %v", err)
+	}
+	_ = resp502.Body.Close()
+	if resp502.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 Bad Gateway when no live fallback, got %d", resp502.StatusCode)
+	}
+	if bDead.InFlight() != 0 {
+		t.Fatalf("expected dead InFlight=0 after 502, got %d", bDead.InFlight())
+	}
+}
