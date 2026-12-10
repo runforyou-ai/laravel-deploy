@@ -1,82 +1,289 @@
-# laravel-deploy
+# laravel-deploy - 面向 Laravel 的轻量级零停机部署与进程托管工具
 
-面向 **Laravel Go**、**Laravel Rust** 与 **Laravel PHP（FrankenPHP + Octane）** 的单机与多机零停机部署及进程托管工具。
 
-## 模块分层
+## 它解决什么问题
 
-```text
-main.go                  # 根入口，调用 cmd.Execute()
-cmd/                     # Cobra CLI 命令层（root.go 分组/全局参数与一命令一文件子命令）
-  internal/config/       # 配置解析（YAML 强校验、go/rust/php 预设、rollout 编排、多机拓扑与按节点裁剪）
-  internal/project/      # 本地项目封装（本地构建 build.command、单文件 .pkg 打包与元数据）
-  internal/process/      # 宿主机版本目录、跨平台子进程与通用监管（解压/Git 镜像构建/软链/环境变量/崩溃自愈/RSS/cgroup）
-  internal/rollout/      # 按进程类别拆分的发布策略（web L7 流式反代零停机 / worker 优雅停旧再拉新 / schedule）
-  internal/daemon/       # 服务端守护进程协调层（rollout 流程执行、部署互斥锁、state.json、本地管理 API）
-  internal/remote/       # 远程服务器操作（SSH/SCP 封装、systemd 渲染安装启停、单机/多机滚动发布）
+`laravel-deploy` 是一个单二进制部署与进程托管工具，将零停机发布能力与 Linux `systemd` 结合，覆盖 **Laravel Go**、**Laravel Rust** 与 **Laravel PHP（FrankenPHP + Octane）** 应用。
+
+每台目标机器上由 `systemd` 托管一个 `laravel-deploy serve` 守护进程，对外监听固定端口对接上游负载均衡或反向代理，对内托管 `web`、`worker`、`schedule` 子进程，并管理隔离的版本目录与跨版本共享目录。
+
+开发与发布侧通过本地单一 `laravel-deploy` CLI 完成完整工作流：借助 SSH 执行打包分发、远端构建、健康检查、流量切换、多机滚动发布、远程运维执行与快速版本回滚。
+
+
+## 快速上手
+
+在项目根目录创建 `laravel-deploy.yaml`，声明应用构建方式与托管服务：
+
+```yaml
+app: my-app
+runtime: go
+source: package
+shared_dirs:
+  - storage
+
+build:
+  os: linux
+  arch: amd64
+  binary: app
+  include:
+    - public
+  command: |
+    npm ci && npm run build
+    CGO_ENABLED=0 GOOS="$LARAVEL_DEPLOY_OS" GOARCH="$LARAVEL_DEPLOY_ARCH" go build -o "$LARAVEL_DEPLOY_OUT/app" .
+    cp -R public/. "$LARAVEL_DEPLOY_OUT/public/"
+
+services:
+  web:
+    mode: web
+    command: ["serve"]
+    listen: 127.0.0.1:8080
+    health_path: /up
+
+  queue-high:
+    mode: worker
+    command: ["queue:work", "--queue=high"]
+    restart_command: ["queue:restart"]
+
+  schedule:
+    mode: schedule
+    command: ["schedule:run"]
 ```
 
-## 核心特性
+在 `deploy/targets/prod/laravel-deploy.yaml` 填写目标服务器信息：
 
-- **三套生态原生适配**：
-  - **Laravel Go**：自动注入 `GOMEMLIMIT`（90% `memory_limit`）、`GOMAXPROCS` 与 `SERVER_SHUTDOWN_TIMEOUT`；
-  - **Laravel Rust**：自动注入 `TOKIO_WORKER_THREADS` 与端口环境变量；
-  - **Laravel PHP (FrankenPHP Octane)**：使用宿主机安装的 `frankenphp`，动态分配隔离 `{{port}}`，配合 `Caddyfile` 中的 `admin off` 配置，自动软链 `.env` 并按进程组统计总 RSS。
-- **自定义声明式 `rollout` 编排**：
-  - 默认按 `web` → `worker` → `schedule` 顺序切换；
-  - 可在 `rollout:` 中编排 `run`（支持 `on: primary` 或 `on: all`）、`service` 与 `mode` 的执行顺序，`rollback` 仅执行服务切换步骤。
-- **三类进程调度与发布策略**：
-  - `web`：内置 L7 流式反代（`FlushInterval: -1`、`RWMutex` + `WaitGroup` 精确排空），探活 2xx 后原子切流、后台排空在途请求，支持 SSE 与长连接；
-  - `worker`：托管队列多副本与后台常驻进程；发布时先优雅停止旧实例（配置 `restart_command` 时执行该命令等待任务完成退出，其余实例发送 `SIGTERM`），再并行启动新版本并校验 `min_ready`，实例退出时自动拉起；
-  - `schedule`：按整分钟（`xx:xx:00`，等效 `* * * * * schedule:run`）触发定时任务，保护运行中任务引用的版本目录并在停机时等待任务收尾。
-- **多机角色拓扑与声明式滚动顺序**：
-  - `deploy/targets/<target>/laravel-deploy.yaml` 支持 `hosts` 列表为每台机器分配不同 `services` 与 `overrides`，严格按 `hosts` 声明顺序逐台滚动发布，并自动按节点身份裁剪远端配置与 `rollout` 步骤。
+```yaml
+host: deploy@10.0.0.11
+remote_dir: /srv/apps/my-app
+service_user: appuser
+use_sudo: true
+deploy_bin: /usr/local/bin/laravel-deploy
+env_file: .env
+```
 
-## 快速开始
-
-1. 根据技术栈选择参考配置并放置于项目根目录 `laravel-deploy.yaml`：
-   - Laravel Go：[examples/laravel-go/laravel-deploy.yaml](examples/laravel-go/laravel-deploy.yaml)
-   - Laravel Rust：[examples/laravel-rust/laravel-deploy.yaml](examples/laravel-rust/laravel-deploy.yaml)
-   - Laravel PHP (FrankenPHP Octane)：[examples/laravel-php-frankenphp/laravel-deploy.yaml](examples/laravel-php-frankenphp/laravel-deploy.yaml)
-2. 在 `deploy/targets/prod/laravel-deploy.yaml` 填写单机或 `hosts` 多机拓扑信息（参考：[examples/multi-server/target.laravel-deploy.yaml](examples/multi-server/target.laravel-deploy.yaml)）。
-3. 初始化远程服务器（创建目录、安装 `laravel-deploy`、按节点裁剪并启用 `systemd` unit；PHP 场景需预先在服务器安装好 `frankenphp` 与 `composer`）：
+编译适用于目标服务器的二进制文件并初始化服务器。`init` 会创建远端应用目录、上传安装 `laravel-deploy`，同时渲染并启用对应的 `systemd` unit：
 
 ```shell
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/laravel-deploy-linux .
 laravel-deploy init -t prod --deploy-bin /tmp/laravel-deploy-linux
 ```
 
-4. 执行零停机发布：
+执行发布命令完成一次零停机上线：
 
 ```shell
 laravel-deploy deploy -t prod
 ```
 
-## 常用命令
+发布启动后，`laravel-deploy` 在本地完成构建并打包为单文件 `.pkg` 上传至目标服务器（`source: git` 模式则在远端隔离版本目录拉取指定分支或引用并执行构建命令），同时自动将 `shared_dirs` 挂载到新版本目录中。
+
+随后，`web` 服务在临时回环端口拉起新版本实例并立即发起 HTTP 健康检查。当探针收到 `2xx` 响应时，内置反向代理将全部新流量原子切换至新版本实例。
+
+切换完成后，守护进程在后台等待旧版本处理完所有在途请求，再向旧实例发送优雅退出信号，保证进行中的请求完整返回。若新版本启动失败或健康检查超时，本次发布立即中止并返回非零退出码，线上流量继续由当前健康版本承接。
+
+运行 `laravel-deploy help` 或 `laravel-deploy help <command>` 可查看任意子命令的完整选项说明。
+
+### 自定义健康检查与流式响应
+
+对于 `mode: web` 服务，`laravel-deploy` 默认每 `200ms` 向 `/up` 发送一次 `GET` 请求，返回 `2xx` 状态码视为健康，默认探测超时为 `30s`，优雅排空等待超时为 `30s`。
+
+内置代理默认启用流式响应刷出（`streaming: true`），支持 SSE 与实时流式输出。在版本切流瞬间遇到旧连接刚关闭引发的建连失败时，反代会自动重试并切换至当前活跃后端。可通过服务字段按需调整探测与超时策略：
+
+```yaml
+services:
+  web:
+    mode: web
+    command: ["serve"]
+    listen: 127.0.0.1:8080
+    health_path: /healthz
+    health_timeout: 45s
+    health_interval: 250ms
+    shutdown_timeout: 120s
+    streaming: true
+```
+
+### Worker 多副本与优雅退场
+
+`mode: worker` 用于托管队列消费进程与独立后台常驻进程，支持通过 `replicas` 配置并行运行的副本数量。
+
+切换版本时，守护进程会先优雅停止旧版本实例：配置了 `restart_command`（例如 `["queue:restart"]`）时执行该命令等待任务收尾退出，未配置时向旧进程组发送 `SIGTERM`。旧实例完全退出后，守护进程并行拉起全部新版本副本，并等待 `min_ready`（默认 `2s`）确认进程稳定存活。运行期间如有副本意外退出，托管进程会以带抖动的指数退避策略自动重新拉起。
+
+```yaml
+services:
+  queue-default:
+    mode: worker
+    command: ["php-cli", "artisan", "queue:work", "--queue=default", "--tries=3"]
+    restart_command: ["php-cli", "artisan", "queue:restart"]
+    replicas: 5
+    min_ready: 2s
+    shutdown_timeout: 120s
+
+  tg-bot:
+    mode: worker
+    command: ["php-cli", "artisan", "bot:run"]
+    replicas: 1
+    shutdown_timeout: 30s
+```
+
+### 整分钟调度任务
+
+`mode: schedule` 会在每分钟 `xx:xx:00` 触发一次指定命令（例如 `["schedule:run"]`），等效于标准的分钟级 Laravel 调度入口。调度任务运行期间会持有对应版本目录的引用计数以保护正在执行的版本，停机或切换版本时会等待当前任务执行完成，默认 `shutdown_timeout` 为 `5m`。
+
+```yaml
+services:
+  schedule:
+    mode: schedule
+    command: ["schedule:run"]
+    shutdown_timeout: 5m
+    nice: 10
+```
+
+### 自定义发布编排
+
+当未配置 `rollout` 时，发布按 `web` → `worker` → `schedule` 的默认顺序切换全部服务。通过在配置中声明 `rollout` 列表，可以显式编排命令步骤（`run`）、单个服务（`service`）以及整类模式（`mode`）的执行顺序。
+
+其中 `run` 步骤支持通过 `on` 指定执行节点范围：`on: primary`（默认值）仅在多机拓扑的主节点运行，适合执行数据库迁移；`on: all` 在目标下的全部节点运行。执行 `rollback` 时仅按配置顺序执行服务切换步骤。
+
+```yaml
+rollout:
+  - run: ["migrate", "--force"]
+    on: primary
+  - mode: web
+  - service: queue-high
+  - mode: schedule
+```
+
+### 运行时适配（Go、Rust 与 PHP）
+
+`laravel-deploy` 为三种 Laravel 生态提供运行时环境变量与构建生命周期预设：
+
+- **Laravel Go**（`runtime: go`，`source: package`）：根据 `memory_limit`、`cpu_cores` 与 `shutdown_timeout` 自动向子进程注入 `GOMEMLIMIT`（内存上限的 90%）、`GOMAXPROCS` 与 `SERVER_SHUTDOWN_TIMEOUT`。
+- **Laravel Rust**（`runtime: rust`，`source: package`）：根据 `cpu_cores` 自动注入 `TOKIO_WORKER_THREADS`，并按 `port_env` / `host_env` 注入动态分配的回环地址与端口。
+- **Laravel PHP（FrankenPHP + Octane）**（`runtime: php`，`source: git`）：使用宿主机预装的 `frankenphp` 与 `composer`；每次发布在隔离版本目录拉取仓库并执行 `git.build_commands`，默认在版本目录下创建指向 `env_file` 的 `.env` 软链，并通过命令模板中的 `{{host}}`、`{{port}}` 占位符注入隔离监听地址（在 `Caddyfile` 全局块中配置 `admin off` 关闭管理端口）。
+
+```yaml
+app: shop
+runtime: php
+source: git
+executable: /usr/local/bin/frankenphp
+shared_dirs:
+  - storage
+symlink_env: true
+
+git:
+  url: git@github.com:acme/shop.git
+  branch: main
+  build_commands:
+    - composer install --no-dev --optimize-autoloader --no-interaction
+    - /usr/local/bin/frankenphp php-cli artisan config:cache
+
+services:
+  web:
+    mode: web
+    command: ["php-cli", "artisan", "octane:frankenphp", "--host={{host}}", "--port={{port}}", "--caddyfile=./Caddyfile"]
+    listen: 127.0.0.1:8080
+```
+
+### 多服务器拓扑与滚动发布
+
+在 `deploy/targets/<target>/laravel-deploy.yaml` 中使用 `hosts` 列表可以声明多台服务器及其承担的服务角色：
+
+```yaml
+remote_dir: /srv/apps/my-app
+service_user: appuser
+use_sudo: true
+deploy_bin: /usr/local/bin/laravel-deploy
+env_file: .env
+
+hosts:
+  - name: web-1
+    host: deploy@10.0.0.11
+    services: [web]
+    primary: true
+    overrides:
+      web:
+        listen: 0.0.0.0:8080
+
+  - name: web-2
+    host: deploy@10.0.0.12
+    services: [web]
+    overrides:
+      web:
+        listen: 0.0.0.0:8080
+        replicas: 2
+        cpu_cores: 4
+
+  - name: worker-1
+    host: deploy@10.0.0.13
+    services: [queue-high, schedule]
+```
+
+执行 `deploy` 时，`laravel-deploy` 严格按照 `hosts` 声明的顺序逐台滚动推进，并自动按节点分配的 `services` 裁剪发送到各机器的配置内容与 `rollout` 步骤。借助 `--host <name>` 参数可以对单个指定节点独立执行发布、状态查询、日志跟踪或版本回滚。
+
+### 资源限制、内存自愈与 systemd 集成
+
+在 Linux 宿主机上，`laravel-deploy` 直接写入 `cgroup v2` 子组为不同服务实施硬性资源隔离：`memory_limit` 写入 `memory.max`，`cpu_cores` 换算为 `cpu.max` 配额。同时支持按服务配置 `nice` 调度优先级与 `oom_score_adj`（守护进程保持 `OOMScoreAdjust=-500`，子进程默认 `0`）。
+
+守护进程按 `memory_check_interval`（默认 `10s`）统计各个服务进程组（包含 FrankenPHP 多进程等子进程树）的 RSS 总占用。当连续两次采样超过 `max_memory_restart` 软阈值时，触发自动零停机自轮转释放内存。
+
+在进程树层面，由 `init` 或 `install` 生成的 `systemd` unit 默认开启 `Type=notify` 启动上报、`WatchdogSec=30s` 看门狗保活与 `Delegate=yes` cgroup 委派权限，子进程输出同时通过滚动日志文件进行切分与 gzip 归档。
+
+
+## 日常运维命令
+
+远程运维与节点点控（支持通过 `--host <name>` 筛选单台节点）：
 
 ```shell
-# 本地构建与单机托管
+laravel-deploy status -t prod [--host web-1] [--json]
+laravel-deploy logs -t prod [--host worker-1] -f -n 200
+laravel-deploy exec -t prod [--host web-1] -- route:list
+laravel-deploy run migrate -t prod [--host web-1]
+laravel-deploy reload -t prod [--host web-1] [--ref main]
+laravel-deploy rollback -t prod [--host web-1] [--release <id>]
+laravel-deploy restart -t prod [--host web-1]
+laravel-deploy deploy -t prod [--host web-2] [--package app.pkg] [--ref v1.2.3] [--skip-build]
+```
+
+本地打包、单机托管与辅助工具：
+
+```shell
 laravel-deploy pack [-c laravel-deploy.yaml] [-o app.pkg]
 laravel-deploy serve [-c laravel-deploy.yaml]
 laravel-deploy reload [-c laravel-deploy.yaml] [--package app.pkg] [--ref main]
 laravel-deploy rollback [-c laravel-deploy.yaml] [--release <id>]
-laravel-deploy status [-c laravel-deploy.yaml] [--json]
 laravel-deploy exec [-c laravel-deploy.yaml] -- migrate --force
-laravel-deploy install [-c laravel-deploy.yaml] [--user appuser]
-
-# 远程单机 / 多机部署与节点点控
-laravel-deploy init -t prod [--host web-1] [--deploy-bin /tmp/laravel-deploy-linux]
-laravel-deploy deploy -t prod [--host web-2] [--package app.pkg] [--ref v1.2.3] [--skip-build]
-laravel-deploy restart -t prod [--host web-1]
-laravel-deploy status -t prod [--host worker-1] [--json]
-laravel-deploy reload -t prod [--host web-1] [--ref main]
-laravel-deploy rollback -t prod [--host web-1]
-laravel-deploy logs -t prod [--host worker-1] -f -n 200
-laravel-deploy exec -t prod [--host web-1] -- route:list
-laravel-deploy run migrate -t prod [--host web-1]
 laravel-deploy render -t prod
+laravel-deploy install [-c laravel-deploy.yaml] [--user appuser]
 laravel-deploy completion zsh
 ```
 
-## 平台支持
 
-当前支持 Linux 生产部署与 macOS 本地开发，操作系统相关实现集中在 `internal/process/os_*.go`。`internal/process/os_windows.go` 提供 Windows 平台编译桩，支持跨平台编译检查（`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...`）。
+## 构建与安装
+
+在本地具备 Go 开发环境时直接从源码构建：
+
+```shell
+go build -o laravel-deploy .
+```
+
+交叉编译用于在 Linux 服务器上运行的静态二进制文件：
+
+```shell
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o laravel-deploy-linux .
+```
+
+也可直接通过 `go install` 安装：
+
+```shell
+go install github.com/runforyou-ai/laravel-deploy@latest
+```
+
+平台支持涵盖 Linux 生产部署与 macOS 本地开发，操作系统差异实现集中于 `internal/process/os_*.go`，其中 `internal/process/os_windows.go` 提供 Windows 平台编译桩以支持跨平台编译检查（`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...`）。
+
+
+## 参考示例
+
+完整的单机与多服务器配置示例位于 [examples](./examples) 目录：
+
+- [examples/laravel-go](examples/laravel-go) — Laravel Go 单机配置与目标服务器配置
+- [examples/laravel-rust](examples/laravel-rust) — Laravel Rust 单机配置与目标服务器配置
+- [examples/laravel-php-frankenphp](examples/laravel-php-frankenphp) — Laravel PHP（FrankenPHP + Octane）Git 构建与多副本配置
+- [examples/multi-server](examples/multi-server) — 多服务器角色拓扑与按节点覆写配置
