@@ -64,11 +64,11 @@ func newTestDeployConfig(t *testing.T) (*config.Config, string) {
 	}
 
 	cfg := &config.Config{
-		App:                 "omi-router",
+		App:                 "demo-app",
 		Runtime:             config.RuntimeGo,
 		Source:              config.SourcePackage,
 		Executable:          "app",
-		PackagePath:         filepath.Join(dir, "omi-router.pkg"),
+		PackagePath:         filepath.Join(dir, "demo-app.pkg"),
 		DataDir:             filepath.Join(dir, "data"),
 		CurrentLink:         filepath.Join(dir, "current"),
 		KeepReleases:        5,
@@ -121,8 +121,8 @@ func newTestDeployConfig(t *testing.T) (*config.Config, string) {
 		Target: config.TargetConfig{
 			Host:        "deploy@10.0.0.2",
 			SSHPort:     22,
-			RemoteDir:   "/srv/apps/omi-router",
-			ServiceUser: "omi",
+			RemoteDir:   "/srv/apps/demo-app",
+			ServiceUser: "appuser",
 			UseSudo:     true,
 			DeployBin:   "/usr/local/bin/laravel-deploy",
 			EnvFile:     envFile,
@@ -135,11 +135,11 @@ func TestRenderSystemdUnit(t *testing.T) {
 	cfg, _ := newTestDeployConfig(t)
 	unit := RenderSystemdUnit(cfg, SystemdOptions{
 		DeployBin:  "/usr/local/bin/laravel-deploy",
-		ConfigPath: "/srv/apps/omi-router/laravel-deploy.yaml",
-		User:       "omi",
+		ConfigPath: "/srv/apps/demo-app/laravel-deploy.yaml",
+		User:       "appuser",
 	})
 	// MaxShutdownTimeout 为 schedule 的 5m，加 15s 为 315s。
-	for _, want := range []string{"Type=notify", "Delegate=yes", "OOMScoreAdjust=-500", "TimeoutStopSec=315s", "User=omi", "ExecReload=/usr/local/bin/laravel-deploy reload -c /srv/apps/omi-router/laravel-deploy.yaml"} {
+	for _, want := range []string{"Type=notify", "Delegate=yes", "OOMScoreAdjust=-500", "TimeoutStopSec=315s", "User=appuser", "ExecReload=/usr/local/bin/laravel-deploy reload -c /srv/apps/demo-app/laravel-deploy.yaml"} {
 		if !strings.Contains(unit, want) {
 			t.Fatalf("systemd unit missing %q:\n%s", want, unit)
 		}
@@ -174,13 +174,13 @@ func TestDeployerInitPackageDeployAndRestart(t *testing.T) {
 	}
 	joinedSSH := strings.Join(cmds, "\n")
 	for _, want := range []string{
-		"sudo mkdir -p '/srv/apps/omi-router' '/srv/apps/omi-router/data'",
-		"sudo chown -R 'omi':'omi' '/srv/apps/omi-router'",
-		"sudo install -m 0755 '/tmp/laravel-deploy-deploy-omi-router.bin' '/usr/local/bin/laravel-deploy'",
-		"sudo chown 'omi':'omi' '/srv/apps/omi-router/omi-router.env.new'",
-		"sudo chmod 0600 '/srv/apps/omi-router/omi-router.env.new'",
+		"sudo mkdir -p '/srv/apps/demo-app' '/srv/apps/demo-app/data'",
+		"sudo chown -R 'appuser':'appuser' '/srv/apps/demo-app'",
+		"sudo install -m 0755 '/tmp/laravel-deploy-deploy-demo-app.bin' '/usr/local/bin/laravel-deploy'",
+		"sudo chown 'appuser':'appuser' '/srv/apps/demo-app/demo-app.env.new'",
+		"sudo chmod 0600 '/srv/apps/demo-app/demo-app.env.new'",
 		"sudo systemctl daemon-reload",
-		"sudo systemctl enable 'omi-router.service'",
+		"sudo systemctl enable 'demo-app.service'",
 	} {
 		if !strings.Contains(joinedSSH, want) {
 			t.Fatalf("Init missing ssh command %q:\n%s", want, joinedSSH)
@@ -198,15 +198,15 @@ func TestDeployerInitPackageDeployAndRestart(t *testing.T) {
 	if err := d.RemoteExec(ctx, cfg, "", "", []string{"migrate"}); err != nil {
 		t.Fatalf("RemoteExec failed: %v", err)
 	}
-	if len(runner.sshCalls) != 1 || !strings.Contains(runner.sshCalls[0].cmd, "sudo -u 'omi' '/usr/local/bin/laravel-deploy' exec") {
-		t.Fatalf("expected RemoteExec to run as service_user omi, got %+v", runner.sshCalls)
+	if len(runner.sshCalls) != 1 || !strings.Contains(runner.sshCalls[0].cmd, "sudo -u 'appuser' '/usr/local/bin/laravel-deploy' exec") {
+		t.Fatalf("expected RemoteExec to run as service_user appuser, got %+v", runner.sshCalls)
 	}
 
 	runner.sshCalls = nil
 	if err := d.RemoteRestartHosts(ctx, cfg, ""); err != nil {
 		t.Fatalf("RemoteRestartHosts failed: %v", err)
 	}
-	if len(runner.sshCalls) != 1 || !strings.Contains(runner.sshCalls[0].cmd, "systemctl restart 'omi-router.service'") {
+	if len(runner.sshCalls) != 1 || !strings.Contains(runner.sshCalls[0].cmd, "systemctl restart 'demo-app.service'") {
 		t.Fatalf("unexpected restart ssh call: %+v", runner.sshCalls)
 	}
 }
@@ -214,7 +214,7 @@ func TestDeployerInitPackageDeployAndRestart(t *testing.T) {
 func TestDeployerMultiHostDeclaredOrderRolloutTrimAndTargeting(t *testing.T) {
 	cfg, _ := newTestDeployConfig(t)
 	cfg.Target.Host = ""
-	// 故意将 worker-1 声明在前面，验证发布严格遵循 hosts 声明顺序，而 migrate 仅在 primary (web-1) 执行。
+	// 验证发布按 hosts 声明顺序执行，on:primary 命令仅在 primary 节点（web-1）运行。
 	cfg.Target.Hosts = []config.HostConfig{
 		{Name: "worker-1", Host: "deploy@10.0.0.13", Services: []string{"queue-high", "schedule"}},
 		{Name: "web-1", Host: "deploy@10.0.0.11", Services: []string{"web"}, Primary: true},
@@ -247,7 +247,7 @@ func TestDeployerMultiHostDeclaredOrderRolloutTrimAndTargeting(t *testing.T) {
 
 	uploadedYAMLByHost := make(map[string]string)
 	for _, up := range runner.uploads {
-		if strings.HasSuffix(up.remotePath, "omi-router-yaml.tmp") || strings.HasSuffix(up.remotePath, "laravel-deploy.yaml.new") {
+		if strings.HasSuffix(up.remotePath, "demo-app-yaml.tmp") || strings.HasSuffix(up.remotePath, "laravel-deploy.yaml.new") {
 			uploadedYAMLByHost[up.host] = up.content
 		}
 	}
@@ -261,7 +261,7 @@ func TestDeployerMultiHostDeclaredOrderRolloutTrimAndTargeting(t *testing.T) {
 		t.Fatalf("worker-1 should keep queue-high/schedule and drop web:\n%s", uploadedYAMLByHost["deploy@10.0.0.13"])
 	}
 
-	// 验证 RemoteExec / RunRemoteShell 默认选中 primary (web-1)，即使 worker-1 在首位。
+	// 验证未指定节点时默认选中 primary 节点（web-1）。
 	runner.sshCalls = nil
 	if err := d.RemoteExec(ctx, cfg, "", "", []string{"route:list"}); err != nil {
 		t.Fatal(err)
@@ -311,8 +311,8 @@ func TestDeployerGitSource(t *testing.T) {
 	}
 	joined := strings.Join(cmds, "\n")
 	for _, want := range []string{
-		"sudo systemctl start 'omi-router.service'",
-		"sudo -u 'omi' '/usr/local/bin/laravel-deploy' reload -c '/srv/apps/omi-router/laravel-deploy.yaml' --ref 'v1.2.3'",
+		"sudo systemctl start 'demo-app.service'",
+		"sudo -u 'appuser' '/usr/local/bin/laravel-deploy' reload -c '/srv/apps/demo-app/laravel-deploy.yaml' --ref 'v1.2.3'",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("Git Deploy missing ssh command %q:\n%s", want, joined)

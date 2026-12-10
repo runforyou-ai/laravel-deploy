@@ -13,7 +13,7 @@ import (
 	"github.com/runforyou-ai/laravel-deploy/internal/process"
 )
 
-// WorkerManager 管理全部 mode=worker 后台常驻进程（队列多副本与单副本独占常驻），发布采用优雅停旧再并行拉新。
+// WorkerManager 管理全部 mode=worker 后台常驻进程，发布时先优雅停止旧实例，再并行启动新版本副本。
 type WorkerManager struct {
 	cfg *config.Config
 	sup *process.Supervisor

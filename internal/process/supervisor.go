@@ -189,7 +189,7 @@ func (s *Supervisor) ActiveList(svcName string) []*Instance {
 	return out
 }
 
-// MarkDraining 将实例标记为排空退场并计入 draining 映射以抑制退出重拉与保护旧版本目录。
+// MarkDraining 将实例标记为排空退场并加入 draining 集合以保护其版本目录。
 func (s *Supervisor) MarkDraining(inst *Instance) {
 	inst.Draining.Store(true)
 	s.mu.Lock()
@@ -301,7 +301,7 @@ func (s *Supervisor) Spawn(svcName string, svc config.ServiceConfig, res Release
 	return inst, nil
 }
 
-// StartSimple 启动非 Web 服务实例并在 min_ready 观察期内验证未提前退出。
+// StartSimple 启动后台服务实例，并在 min_ready 窗口内确认进程保持运行。
 func (s *Supervisor) StartSimple(ctx context.Context, svcName string, svc config.ServiceConfig, res ReleaseResult) (*Instance, error) {
 	inst, err := s.Spawn(svcName, svc, res, 0)
 	if err != nil {
@@ -325,7 +325,7 @@ func (s *Supervisor) StartSimple(ctx context.Context, svcName string, svc config
 	return inst, nil
 }
 
-// StopDirect 立即停止未加入排空队列的临时实例。
+// StopDirect 直接停止单个受管实例并回收进程资源。
 func (s *Supervisor) StopDirect(inst *Instance, timeout time.Duration) {
 	inst.Stopped.Store(true)
 	_ = inst.Proc.GracefulStop()
@@ -602,7 +602,7 @@ func (s *Supervisor) checkMemoryLimits() {
 	}
 }
 
-// RotateSimpleInstance 执行默认无代理实例的优雅停旧再拉新同版本轮转。
+// RotateSimpleInstance 对单个后台实例执行同版本优雅停旧再拉新轮转。
 func (s *Supervisor) RotateSimpleInstance(oldInst *Instance, svc config.ServiceConfig) {
 	if s.shuttingDown.Load() || !s.IsInstanceActive(oldInst.Service, oldInst.ID) {
 		return
@@ -658,7 +658,7 @@ func (s *Supervisor) ShutdownAll() {
 	s.logs.CloseAll()
 }
 
-// SnapshotServices 返回当前全部托管服务（除 schedule 外）的实时实例状态快照。
+// SnapshotServices 返回全部托管服务的实时实例状态快照。
 func (s *Supervisor) SnapshotServices() map[string]ServiceStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()

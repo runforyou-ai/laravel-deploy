@@ -269,7 +269,7 @@ func (d *Daemon) Reload(ctx context.Context, req ReloadRequest) (string, error) 
 	return res.Meta.ReleaseID, nil
 }
 
-// Rollback 零停机回滚至指定 releaseID，或自动回滚至最近一次历史版本（回滚跳过 rollout.run 命令）。
+// Rollback 零停机回滚至指定 releaseID 或最近一次历史版本，仅执行服务切换步骤。
 func (d *Daemon) Rollback(ctx context.Context, releaseID string) (string, error) {
 	d.deployMu.Lock()
 	defer d.deployMu.Unlock()

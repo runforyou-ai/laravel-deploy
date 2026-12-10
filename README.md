@@ -19,14 +19,14 @@ cmd/laravel-deploy/      # 薄 CLI 入口（参数解析与分发）
 - **三套生态原生适配**：
   - **Laravel Go**：自动注入 `GOMEMLIMIT`（90% `memory_limit`）、`GOMAXPROCS` 与 `SERVER_SHUTDOWN_TIMEOUT`；
   - **Laravel Rust**：自动注入 `TOKIO_WORKER_THREADS` 与端口环境变量；
-  - **Laravel PHP (FrankenPHP Octane)**：直接使用宿主机已安装的 `frankenphp`，动态分配隔离 `{{port}}`、配合 `Caddyfile` 的 `admin off` 关闭管理端口、自动 `.env` 软链与进程组总 RSS 统计。
+  - **Laravel PHP (FrankenPHP Octane)**：使用宿主机安装的 `frankenphp`，动态分配隔离 `{{port}}`，配合 `Caddyfile` 中的 `admin off` 配置，自动软链 `.env` 并按进程组统计总 RSS。
 - **自定义声明式 `rollout` 编排**：
-  - 未配置 `rollout` 时按 `web` → `worker` → `schedule` 默认切换；
-  - 需要控制迁移或服务上线顺序时，可在 `rollout:` 中自由编排 `run`（支持 `on: primary` 或 `on: all`）、`service` 与 `mode` 步骤（`rollback` 自动跳过 `run` 步骤）。
+  - 默认按 `web` → `worker` → `schedule` 顺序切换；
+  - 可在 `rollout:` 中编排 `run`（支持 `on: primary` 或 `on: all`）、`service` 与 `mode` 的执行顺序，`rollback` 仅执行服务切换步骤。
 - **三类进程调度与发布策略**：
-  - `web`：内置 L7 流式反代（`FlushInterval: -1`、`RWMutex` + `WaitGroup` 精确排空），探活 2xx 后原子切流、后台排空在途请求，完美支持 SSE 与长连接；
-  - `worker`：统一托管队列多副本与独立后台常驻业务（如长连接机器人）；发布时先优雅停止全部旧实例（配了 `restart_command` 如 `queue:restart` 则发信号等其跑完当前 Job 退出，否则发 `SIGTERM`），再并行拉起新版本并校验 `min_ready`；运行中崩溃或 `--max-time` 正常退出自动拉起；
-  - `schedule`：极简整分钟（`xx:xx:00`，等效 `* * * * * schedule:run`）触发器，互斥与异常留给 Laravel 框架自身处理，仅保障版本目录不提前清理与停机优雅收尾。
+  - `web`：内置 L7 流式反代（`FlushInterval: -1`、`RWMutex` + `WaitGroup` 精确排空），探活 2xx 后原子切流、后台排空在途请求，支持 SSE 与长连接；
+  - `worker`：托管队列多副本与后台常驻进程；发布时先优雅停止旧实例（配置 `restart_command` 时执行该命令等待任务完成退出，其余实例发送 `SIGTERM`），再并行启动新版本并校验 `min_ready`，实例退出时自动拉起；
+  - `schedule`：按整分钟（`xx:xx:00`，等效 `* * * * * schedule:run`）触发定时任务，保护运行中任务引用的版本目录并在停机时等待任务收尾。
 - **多机角色拓扑与声明式滚动顺序**：
   - `deploy/targets/<target>/laravel-deploy.yaml` 支持 `hosts` 列表为每台机器分配不同 `services` 与 `overrides`，严格按 `hosts` 声明顺序逐台滚动发布，并自动按节点身份裁剪远端配置与 `rollout` 步骤。
 
@@ -60,7 +60,7 @@ laravel-deploy reload [-c laravel-deploy.yaml] [--package app.pkg] [--ref main]
 laravel-deploy rollback [-c laravel-deploy.yaml] [--release <id>]
 laravel-deploy status [-c laravel-deploy.yaml] [--json]
 laravel-deploy exec [-c laravel-deploy.yaml] -- migrate --force
-laravel-deploy install [-c laravel-deploy.yaml] [--user omi]
+laravel-deploy install [-c laravel-deploy.yaml] [--user appuser]
 
 # 远程单机 / 多机部署与节点点控
 laravel-deploy init -t prod [--host web-1] [--deploy-bin /tmp/laravel-deploy-linux]
@@ -75,6 +75,6 @@ laravel-deploy run migrate -t prod [--host web-1]
 laravel-deploy render -t prod --systemd
 ```
 
-## 跨平台与 Windows Server 扩展架构
+## 平台支持
 
-第一版完整支持 Linux（生产）与 macOS（本地开发测试），全部操作系统相关实现均收口在 `internal/process/` 包中（`os_*.go`）。`internal/process/os_windows.go` 保留完整编译签名占位，`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...` 可直接通过，后续接入 Windows Server 时仅需在该文件补齐 Job Object、Console Ctrl 优雅停机信号、进程组 RSS 与 Windows Service 适配即可。
+当前支持 Linux 生产部署与 macOS 本地开发，操作系统相关实现集中在 `internal/process/os_*.go`。`internal/process/os_windows.go` 提供 Windows 平台编译桩，支持跨平台编译检查（`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...`）。

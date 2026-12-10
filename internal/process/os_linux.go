@@ -73,7 +73,7 @@ func setupCgroupV2(pid int, opts StartOptions) (string, error) {
 
 	currentDir := filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(relPath, "/"))
 	rootDir := currentDir
-	// cgroup v2 要求父节点无直属进程后才能开启 subtree_control，首次配置时将守护进程及既有无限制子进程迁入 supervisor 子组。
+	// cgroup v2 要求父节点仅含子 cgroup 时开启 subtree_control，首次配置时将守护进程与既有子进程迁入 supervisor 子组。
 	if filepath.Base(currentDir) != "supervisor" {
 		supDir := filepath.Join(rootDir, "supervisor")
 		if err := os.MkdirAll(supDir, 0o755); err != nil {
@@ -103,7 +103,7 @@ func setupCgroupV2(pid int, opts StartOptions) (string, error) {
 		return "", fmt.Errorf("cgroup dir %s unavailable", rootDir)
 	}
 
-	// 先创建子 cgroup 并迁出新派生子进程，确保 rootDir 无直属进程后再开启 subtree_control。
+	// 将新子进程迁入子 cgroup 后再为 rootDir 开启 subtree_control。
 	safeID := strings.ReplaceAll(opts.ID, "#", "-")
 	childDir := filepath.Join(rootDir, fmt.Sprintf("laravel-deploy-%s-%d", safeID, pid))
 	if err := os.Mkdir(childDir, 0o755); err != nil {

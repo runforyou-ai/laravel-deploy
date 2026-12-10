@@ -1,5 +1,5 @@
 # Laravel for Go 部署配置示例。
-app: omi-router
+app: my-app
 runtime: go
 source: package
 shared_dirs:

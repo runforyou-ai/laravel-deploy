@@ -33,7 +33,7 @@ type PackageMeta struct {
 	BuiltAt       time.Time `json:"built_at"`
 }
 
-// ValidateRelPath 校验相对路径安全，拒绝绝对路径、反斜杠或向上逃逸路径。
+// ValidateRelPath 校验路径为根目录内的相对路径。
 func ValidateRelPath(rel string) error {
 	if rel == "" {
 		return errors.New("empty path")

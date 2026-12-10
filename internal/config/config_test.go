@@ -10,7 +10,7 @@ import (
 
 func TestLoadGoDefaultsSharedDirsAndSchedule(t *testing.T) {
 	dir := t.TempDir()
-	yamlText := `app: omi-router
+	yamlText := `app: demo-app
 env_file: .env.prod
 shared_dirs:
   - storage
@@ -143,7 +143,7 @@ services:
 
 func TestLoadWithMultiHostsDeclaredOrderAndRolloutTrim(t *testing.T) {
 	dir := t.TempDir()
-	rootYAML := `app: omi
+	rootYAML := `app: demo-app
 rollout:
   - run: ["migrate", "--force"]
   - mode: web
@@ -171,8 +171,8 @@ services:
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	targetYAML := `remote_dir: /srv/apps/omi
-service_user: omi
+	targetYAML := `remote_dir: /srv/apps/demo-app
+service_user: appuser
 use_sudo: true
 hosts:
   - name: web-2
@@ -214,7 +214,7 @@ hosts:
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 非 primary 节点去掉 on:primary 的 migrate，保留 mode:web 与 on:all 的 cache:warm。
+	// 普通节点保留自身服务步骤与 on:all 命令。
 	if web2Cfg.Services["web"].Replicas != 2 || len(web2Cfg.Rollout) != 2 || web2Cfg.Rollout[0].Mode != ModeWeb || web2Cfg.Rollout[1].Run[0] != "cache:warm" {
 		t.Fatalf("unexpected web-2 trimmed config: svcs=%+v rollout=%+v", web2Cfg.Services, web2Cfg.Rollout)
 	}
@@ -236,7 +236,7 @@ hosts:
 		t.Fatalf("worker-1 should keep queue-high/schedule rollout + on:all: svcs=%+v rollout=%+v", worker1Cfg.Services, worker1Cfg.Rollout)
 	}
 
-	remoteYAML, err := worker1Cfg.RenderRemoteYAML("/srv/apps/omi", false)
+	remoteYAML, err := worker1Cfg.RenderRemoteYAML("/srv/apps/demo-app", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,12 +260,12 @@ func TestValidationErrors(t *testing.T) {
 			yaml: "app: demo\nunknown_key: 1\nservices:\n  web:\n    mode: web\n    listen: 127.0.0.1:8080\n",
 		},
 		{
-			name: "generic runtime removed",
-			yaml: "app: demo\nruntime: generic\nservices:\n  web:\n    mode: web\n    listen: 127.0.0.1:8080\n",
+			name: "unsupported runtime",
+			yaml: "app: demo\nruntime: ruby\nservices:\n  web:\n    mode: web\n    listen: 127.0.0.1:8080\n",
 		},
 		{
-			name: "singleton mode removed",
-			yaml: "app: demo\nservices:\n  bot:\n    mode: singleton\n    command: [\"bot:run\"]\n",
+			name: "unsupported service mode",
+			yaml: "app: demo\nservices:\n  bot:\n    mode: custom\n    command: [\"bot:run\"]\n",
 		},
 		{
 			name: "git missing url",

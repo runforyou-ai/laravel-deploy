@@ -258,7 +258,7 @@ func NewServer(listenAddr string) (*Server, error) {
 		return nil, fmt.Errorf("rollout: listen %s: %w", listenAddr, err)
 	}
 	router := NewRouter()
-	// 保持整请求流式传输不断开，支持 AI SSE 长流式响应与大文件传输。
+	// 启用流式长连接传输，支持 SSE 与大文件响应。
 	srv := &http.Server{
 		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,

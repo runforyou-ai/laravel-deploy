@@ -563,7 +563,7 @@ func TestDaemonEndToEndGoCustomRolloutAndZeroDowntime(t *testing.T) {
 		t.Fatal("web process was not recovered after kill")
 	}
 
-	// 验证回滚跳过 rollout.run（migrate 仅记录了 v1 与 v2 两次）。
+	// 验证回滚仅执行服务切换步骤，migrate 保持 v1 与 v2 两次记录。
 	migBeforeRB, _ := os.ReadFile(migrateMarker)
 	rbResp, err := client.Rollback(ctx, "")
 	if err != nil {
@@ -659,7 +659,7 @@ func TestDaemonParallelWorkersAndQueueRestartCommand(t *testing.T) {
 	go func() { runErrCh <- d.Run(ctx) }()
 	<-d.Ready()
 	bootElapsed := time.Since(bootStart)
-	// 验证 5 个副本并行完成 min_ready(400ms)，显著小于串行 2s。
+	// 验证 5 个副本并行完成 min_ready（400ms）。
 	if bootElapsed > 1800*time.Millisecond {
 		t.Fatalf("expected parallel worker startup within 1.8s, took %v", bootElapsed)
 	}
