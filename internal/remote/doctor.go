@@ -15,7 +15,7 @@ import (
 const (
 	// DoctorPass 表示诊断项通过。
 	DoctorPass = "pass"
-	// DoctorWarn 表示存在需要注意的提醒项，不影响继续执行。
+	// DoctorWarn 表示存在非阻断的提醒项。
 	DoctorWarn = "warn"
 	// DoctorFail 表示存在阻断发布的配置或环境错误。
 	DoctorFail = "fail"

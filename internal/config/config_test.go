@@ -351,11 +351,11 @@ func TestTargetDiscoveryAndInference(t *testing.T) {
 	if loadedProd, err := LoadWithTarget(cfgPath, "prod"); err != nil || loadedProd.Target.EnvFile != filepath.Join(prodDir, ".env") {
 		t.Fatalf("expected auto-discovered .env in prod dir, got (%+v, %v)", loadedProd, err)
 	}
-	if err := os.WriteFile(filepath.Join(prodDir, "laravel-deploy.yaml"), []byte("host: deploy@1.2.3.4\nuse_sudo: true\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(prodDir, "laravel-deploy.yaml"), []byte("host: deploy@1.2.3.4\nunknown_field: true\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadWithTarget(cfgPath, "prod"); err == nil {
-		t.Fatal("expected unknown field error for use_sudo")
+		t.Fatal("expected unknown field error for unknown_field")
 	}
 	if err := os.WriteFile(filepath.Join(prodDir, "laravel-deploy.yaml"), []byte("host: deploy@1.2.3.4\n"), 0o644); err != nil {
 		t.Fatal(err)

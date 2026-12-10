@@ -191,7 +191,7 @@ func (m *WorkerManager) startReplicasParallel(ctx context.Context, svcName strin
 	return insts, nil
 }
 
-// waitTimestampGranularity 保证两次相邻 queue:restart 之间至少间隔 1.1 秒以兼容 PHP 秒级时间戳比对。
+// waitTimestampGranularity 保证相邻两次 queue:restart 至少间隔 1.1 秒，匹配秒级时间戳精度。
 func (m *WorkerManager) waitTimestampGranularity(ctx context.Context, cmdKey string) error {
 	m.mu.Lock()
 	prev, ok := m.lastRestart[cmdKey]

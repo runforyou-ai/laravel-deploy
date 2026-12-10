@@ -205,7 +205,7 @@ func (c *Config) ConfigForHost(rh ResolvedHost) (*Config, error) {
 	return &clone, nil
 }
 
-// RenderRemoteYAML 生成部署到远端状态目录的独立 config.yaml 内容（应用根目录仅保留 .env、storage 与 public 软链）。
+// RenderRemoteYAML 生成部署到远端状态目录的独立 config.yaml 内容。
 func (c *Config) RenderRemoteYAML(appDir, stateDir string, hasRemoteEnv bool) ([]byte, error) {
 	remoteCfg := *c
 	remoteCfg.DefaultTarget = ""
