@@ -63,8 +63,11 @@ tasks:
 	if cfg.Executable != "app" || cfg.Build.Binary != "app" {
 		t.Fatalf("unexpected executable/binary: %s / %s", cfg.Executable, cfg.Build.Binary)
 	}
-	if cfg.CurrentLink != filepath.Join(dir, "current") {
-		t.Fatalf("unexpected CurrentLink: %s", cfg.CurrentLink)
+	if cfg.AppDir != dir || cfg.StateDir != filepath.Join(dir, ".laravel-deploy") {
+		t.Fatalf("unexpected AppDir/StateDir: app=%s state=%s", cfg.AppDir, cfg.StateDir)
+	}
+	if cfg.SharedDir() != dir || cfg.ReleasesDir() != filepath.Join(dir, ".laravel-deploy", "releases") {
+		t.Fatalf("unexpected SharedDir/ReleasesDir: %s / %s", cfg.SharedDir(), cfg.ReleasesDir())
 	}
 	schedSvc := cfg.Services["schedule"]
 	if schedSvc.ShutdownTimeout.Std() != 5*time.Minute {
@@ -175,7 +178,7 @@ services:
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	targetYAML := `remote_dir: /srv/apps/demo-app
+	targetYAML := `remote_dir: /var/www/demo-app
 service_user: appuser
 use_sudo: true
 hosts:
@@ -240,11 +243,11 @@ hosts:
 		t.Fatalf("worker-1 should keep queue-high/schedule rollout + on:all: svcs=%+v rollout=%+v", worker1Cfg.Services, worker1Cfg.Rollout)
 	}
 
-	remoteYAML, err := worker1Cfg.RenderRemoteYAML("/srv/apps/demo-app", false)
+	remoteYAML, err := worker1Cfg.RenderRemoteYAML("/var/www/demo-app", "/var/lib/laravel-deploy/demo-app", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(remoteYAML), "migrate") || !strings.Contains(string(remoteYAML), "queue-high") {
+	if strings.Contains(string(remoteYAML), "migrate") || !strings.Contains(string(remoteYAML), "queue-high") || !strings.Contains(string(remoteYAML), "/var/lib/laravel-deploy/demo-app") {
 		t.Fatalf("unexpected worker-1 remote YAML:\n%s", remoteYAML)
 	}
 
@@ -333,19 +336,22 @@ func TestTargetDiscoveryAndInference(t *testing.T) {
 	if err := os.MkdirAll(prodDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(prodDir, "laravel-deploy.yaml"), []byte("host: deploy@1.2.3.4\nremote_dir: /srv/apps/demo\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(prodDir, "laravel-deploy.yaml"), []byte("host: deploy@1.2.3.4\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	if got, err := ResolveTargetName(cfg, ""); err != nil || got != "prod" {
 		t.Fatalf("expected single target prod, got (%q, %v)", got, err)
 	}
+	if loadedProd, err := LoadWithTarget(cfgPath, "prod"); err != nil || loadedProd.Target.RemoteDir != "/var/www/demo" || loadedProd.Target.StateDir != "/var/lib/laravel-deploy/demo" {
+		t.Fatalf("expected default /var/www/demo & /var/lib/laravel-deploy/demo, got (%+v, %v)", loadedProd, err)
+	}
 	if got, isRemote, err := InferOptionalTarget(cfg, ""); err != nil || !isRemote || got != "prod" {
 		t.Fatalf("expected auto remote target prod, got (%q, %v, %v)", got, isRemote, err)
 	}
 
 	// 本地守护进程 admin.json 存在时优先命中本地模式。
-	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+	if err := os.MkdirAll(cfg.StateDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(cfg.AdminFile(), []byte(`{}`), 0o600); err != nil {
@@ -360,7 +366,7 @@ func TestTargetDiscoveryAndInference(t *testing.T) {
 	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(stagingDir, "laravel-deploy.yaml"), []byte("host: deploy@1.2.3.5\nremote_dir: /srv/apps/demo\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(stagingDir, "laravel-deploy.yaml"), []byte("host: deploy@1.2.3.5\nremote_dir: /var/www/demo\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -412,7 +418,7 @@ services:
 
 	if err := os.WriteFile(filepath.Join(siteADir, "laravel-deploy.yaml"), []byte(`app: shop-site-a
 host: deploy@10.0.0.11
-remote_dir: /srv/apps/shop-site-a
+remote_dir: /var/www/shop-site-a
 overrides:
   web:
     listen: 127.0.0.1:8081
@@ -421,7 +427,7 @@ overrides:
 	}
 	if err := os.WriteFile(filepath.Join(siteBDir, "laravel-deploy.yaml"), []byte(`app: shop-site-b
 host: deploy@10.0.0.11
-remote_dir: /srv/apps/shop-site-b
+remote_dir: /var/www/shop-site-b
 overrides:
   web:
     listen: 127.0.0.1:8082
@@ -445,12 +451,12 @@ overrides:
 		t.Fatalf("unexpected site-b config: %+v", cfgB)
 	}
 
-	remoteA, err := cfgA.RenderRemoteYAML("/srv/apps/shop-site-a", true)
-	if err != nil || !strings.Contains(string(remoteA), "shop-site-a.pkg") || !strings.Contains(string(remoteA), "shop-site-a.env") {
+	remoteA, err := cfgA.RenderRemoteYAML("/var/www/shop-site-a", "/var/lib/laravel-deploy/shop-site-a", true)
+	if err != nil || !strings.Contains(string(remoteA), "/var/lib/laravel-deploy/shop-site-a/app.pkg") || !strings.Contains(string(remoteA), "/var/www/shop-site-a/.env") {
 		t.Fatalf("unexpected remote YAML A:\n%s\nerr=%v", remoteA, err)
 	}
-	remoteB, err := cfgB.RenderRemoteYAML("/srv/apps/shop-site-b", true)
-	if err != nil || !strings.Contains(string(remoteB), "shop-site-b.pkg") || !strings.Contains(string(remoteB), "shop-site-b.env") {
+	remoteB, err := cfgB.RenderRemoteYAML("/var/www/shop-site-b", "/var/lib/laravel-deploy/shop-site-b", true)
+	if err != nil || !strings.Contains(string(remoteB), "/var/lib/laravel-deploy/shop-site-b/app.pkg") || !strings.Contains(string(remoteB), "/var/www/shop-site-b/.env") {
 		t.Fatalf("unexpected remote YAML B:\n%s\nerr=%v", remoteB, err)
 	}
 
@@ -459,7 +465,7 @@ overrides:
 	if err := os.MkdirAll(badDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(badDir, "laravel-deploy.yaml"), []byte("app: InvalidApp\nhost: deploy@10.0.0.11\nremote_dir: /srv/apps/bad\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(badDir, "laravel-deploy.yaml"), []byte("app: InvalidApp\nhost: deploy@10.0.0.11\nremote_dir: /var/www/bad\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadWithTarget(cfgPath, "bad-app"); err == nil {
@@ -471,7 +477,7 @@ overrides:
 	if err := os.MkdirAll(badBranchDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(badBranchDir, "laravel-deploy.yaml"), []byte("git_branch: release\nhost: deploy@10.0.0.11\nremote_dir: /srv/apps/bad\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(badBranchDir, "laravel-deploy.yaml"), []byte("git_branch: release\nhost: deploy@10.0.0.11\nremote_dir: /var/www/bad\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadWithTarget(cfgPath, "bad-branch"); err == nil {
@@ -500,7 +506,7 @@ services:
 	if err := os.MkdirAll(phpBranchDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(phpBranchDir, "laravel-deploy.yaml"), []byte("app: shop-canary\ngit_branch: canary\nhost: deploy@10.0.0.11\nremote_dir: /srv/apps/shop-canary\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(phpBranchDir, "laravel-deploy.yaml"), []byte("app: shop-canary\ngit_branch: canary\nhost: deploy@10.0.0.11\nremote_dir: /var/www/shop-canary\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	gitCfg, err := LoadWithTarget(gitCfgPath, "site-canary")

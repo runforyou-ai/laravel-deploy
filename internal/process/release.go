@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -307,19 +306,31 @@ func PrepareReleaseLinks(releaseDir, sharedRoot, envFile string, sharedDirs []st
 	return nil
 }
 
-// UpdateCurrentLink 原子更新固定 current 软链指向当前活跃版本目录。
-func UpdateCurrentLink(linkPath, releaseDir string) error {
-	if linkPath == "" {
+// UpdatePublicLink 原子更新应用目录下的 public 软链指向当前活跃版本的 public 目录。
+func UpdatePublicLink(appDir, releaseDir string) error {
+	if appDir == "" || releaseDir == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
-		return fmt.Errorf("process: create current link parent: %w", err)
+	srcPublic := filepath.Join(releaseDir, "public")
+	info, err := os.Stat(srcPublic)
+	if err != nil || !info.IsDir() {
+		return nil
 	}
-	return replaceWithSymlink(linkPath, releaseDir)
+
+	destPublic := filepath.Join(appDir, "public")
+	if existing, err := os.Lstat(destPublic); err == nil {
+		if existing.Mode()&os.ModeSymlink == 0 && existing.IsDir() {
+			return nil
+		}
+	}
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		return fmt.Errorf("process: create app dir: %w", err)
+	}
+	return replaceWithSymlink(destPublic, srcPublic)
 }
 
-// Prune 保留最新的 keep 个版本以及 protected 中的版本目录，删除其余过期目录。
-func Prune(releasesDir string, keep int, protected map[string]struct{}) ([]string, error) {
+// Prune 删除 releasesDir 中不在 protected 集合中的旧版本目录与超时临时目录。
+func Prune(releasesDir string, protected map[string]struct{}) ([]string, error) {
 	entries, err := os.ReadDir(releasesDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -328,12 +339,7 @@ func Prune(releasesDir string, keep int, protected map[string]struct{}) ([]strin
 		return nil, err
 	}
 
-	type candidate struct {
-		id      string
-		builtAt time.Time
-	}
-
-	var candidates []candidate
+	var removed []string
 	cutoff := time.Now().Add(-time.Minute)
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -347,34 +353,13 @@ func Prune(releasesDir string, keep int, protected map[string]struct{}) ([]strin
 			}
 			continue
 		}
-		builtAt := time.Time{}
-		if meta, err := project.ReadReleaseMeta(fullPath); err == nil {
-			builtAt = meta.BuiltAt
-		} else if info, err := entry.Info(); err == nil {
-			builtAt = info.ModTime()
-		}
-		candidates = append(candidates, candidate{id: name, builtAt: builtAt})
-	}
-
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].builtAt.Equal(candidates[j].builtAt) {
-			return candidates[i].id > candidates[j].id
-		}
-		return candidates[i].builtAt.After(candidates[j].builtAt)
-	})
-
-	var removed []string
-	for idx, c := range candidates {
-		if idx < keep {
+		if _, ok := protected[name]; ok {
 			continue
 		}
-		if _, ok := protected[c.id]; ok {
-			continue
+		if err := os.RemoveAll(fullPath); err != nil {
+			return removed, fmt.Errorf("process: remove release %s: %w", name, err)
 		}
-		if err := os.RemoveAll(filepath.Join(releasesDir, c.id)); err != nil {
-			return removed, fmt.Errorf("process: remove release %s: %w", c.id, err)
-		}
-		removed = append(removed, c.id)
+		removed = append(removed, name)
 	}
 	return removed, nil
 }

@@ -58,9 +58,9 @@ func newRunCmd(opts *rootOptions) *cobra.Command {
 				return opts.newDeployer(out).RunRemoteShell(cmd.Context(), cfg, rf.host, task.Shell)
 			case len(task.App) > 0:
 				if targetName != "" {
-					return opts.newDeployer(out).RemoteExec(cmd.Context(), cfg, rf.host, "", task.App)
+					return opts.newDeployer(out).RemoteExec(cmd.Context(), cfg, rf.host, task.App)
 				}
-				return daemon.Exec(cmd.Context(), cfg, "", task.App)
+				return daemon.Exec(cmd.Context(), cfg, task.App)
 			default:
 				return fmt.Errorf("任务 %q 未配置执行内容", taskName)
 			}

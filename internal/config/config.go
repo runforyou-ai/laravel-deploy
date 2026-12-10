@@ -114,12 +114,11 @@ type Config struct {
 	Source              string                   `yaml:"source,omitempty"`
 	Executable          string                   `yaml:"executable,omitempty"`
 	PackagePath         string                   `yaml:"package_path,omitempty"`
-	DataDir             string                   `yaml:"data_dir,omitempty"`
-	CurrentLink         string                   `yaml:"current_link,omitempty"`
+	AppDir              string                   `yaml:"app_dir,omitempty"`
+	StateDir            string                   `yaml:"state_dir,omitempty"`
 	EnvFile             string                   `yaml:"env_file,omitempty"`
 	SharedDirs          []string                 `yaml:"shared_dirs,omitempty"`
 	SymlinkEnv          *bool                    `yaml:"symlink_env,omitempty"`
-	KeepReleases        int                      `yaml:"keep_releases,omitempty"`
 	MaxDraining         int                      `yaml:"max_draining,omitempty"`
 	MemoryCheckInterval Duration                 `yaml:"memory_check_interval,omitempty"`
 	Build               BuildConfig              `yaml:"build,omitempty"`
@@ -162,29 +161,29 @@ func (c *Config) ShouldSymlinkEnv() bool {
 	return c.Runtime == RuntimePHP
 }
 
-// SharedDir 返回持久化共享根目录路径。
+// SharedDir 返回应用根目录（shared_dirs 中的持久化目录直接挂载在此目录下）。
 func (c *Config) SharedDir() string {
-	return filepath.Join(c.DataDir, "shared")
+	return c.AppDir
 }
 
-// RepoDir 返回服务端 Git 镜像仓库目录路径。
+// RepoDir 返回工具状态目录下的 Git 镜像仓库路径。
 func (c *Config) RepoDir() string {
-	return filepath.Join(c.DataDir, "repo")
+	return filepath.Join(c.StateDir, "repo")
 }
 
-// ReleasesDir 返回持久版本解压目录路径。
+// ReleasesDir 返回工具状态目录下的版本解压目录路径。
 func (c *Config) ReleasesDir() string {
-	return filepath.Join(c.DataDir, "releases")
+	return filepath.Join(c.StateDir, "releases")
 }
 
-// StateFile 返回持久化状态文件路径。
+// StateFile 返回工具状态目录下的持久化状态文件路径。
 func (c *Config) StateFile() string {
-	return filepath.Join(c.DataDir, "state.json")
+	return filepath.Join(c.StateDir, "state.json")
 }
 
-// AdminFile 返回本地管理接口元数据文件路径。
+// AdminFile 返回工具状态目录下的本地管理接口元数据文件路径。
 func (c *Config) AdminFile() string {
-	return filepath.Join(c.DataDir, "admin.json")
+	return filepath.Join(c.StateDir, "admin.json")
 }
 
 // MaxShutdownTimeout 返回全部服务中最大的优雅停机时长。
@@ -270,6 +269,7 @@ type HostConfig struct {
 	SSHPort     int                        `yaml:"ssh_port,omitempty"`
 	SSHKey      string                     `yaml:"ssh_key,omitempty"`
 	RemoteDir   string                     `yaml:"remote_dir,omitempty"`
+	StateDir    string                     `yaml:"state_dir,omitempty"`
 	ServiceUser string                     `yaml:"service_user,omitempty"`
 	UseSudo     *bool                      `yaml:"use_sudo,omitempty"`
 	DeployBin   string                     `yaml:"deploy_bin,omitempty"`
@@ -289,6 +289,7 @@ type TargetConfig struct {
 	SSHPort     int                        `yaml:"ssh_port,omitempty"`
 	SSHKey      string                     `yaml:"ssh_key,omitempty"`
 	RemoteDir   string                     `yaml:"remote_dir,omitempty"`
+	StateDir    string                     `yaml:"state_dir,omitempty"`
 	ServiceUser string                     `yaml:"service_user,omitempty"`
 	UseSudo     bool                       `yaml:"use_sudo,omitempty"`
 	DeployBin   string                     `yaml:"deploy_bin,omitempty"`
@@ -446,6 +447,12 @@ func LoadWithTarget(rootPath, targetName string) (*Config, error) {
 	}
 	if target.SSHPort == 0 {
 		target.SSHPort = 22
+	}
+	if len(target.Hosts) == 0 && strings.TrimSpace(target.RemoteDir) == "" {
+		target.RemoteDir = "/var/www/" + cfg.App
+	}
+	if strings.TrimSpace(target.StateDir) == "" {
+		target.StateDir = "/var/lib/laravel-deploy/" + cfg.App
 	}
 	if target.DeployBin == "" {
 		target.DeployBin = "/usr/local/bin/laravel-deploy"

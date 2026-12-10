@@ -23,7 +23,6 @@ type StatusResponse struct {
 	DrainingCount    int                              `json:"draining_count"`
 	UpdatedAt        string                           `json:"updated_at,omitempty"`
 	Services         map[string]process.ServiceStatus `json:"services"`
-	History          []ReleaseRecord                  `json:"history,omitempty"`
 }
 
 // ReloadRequest 是 POST /v1/reload 的请求体。
@@ -32,15 +31,10 @@ type ReloadRequest struct {
 	GitRef      string `json:"git_ref,omitempty"`
 }
 
-// ReloadResponse 是 POST /v1/reload 或 POST /v1/rollback 的响应体。
+// ReloadResponse 是 POST /v1/reload 的响应体。
 type ReloadResponse struct {
 	ReleaseID  string `json:"release_id"`
 	DurationMs int64  `json:"duration_ms"`
-}
-
-// RollbackRequest 是 POST /v1/rollback 的请求体。
-type RollbackRequest struct {
-	ReleaseID string `json:"release_id,omitempty"`
 }
 
 type apiErrorResponse struct {
@@ -60,23 +54,6 @@ func (d *Daemon) buildAdminHandler(token string) http.Handler {
 		}
 		start := time.Now()
 		releaseID, err := d.Reload(r.Context(), req)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, apiErrorResponse{Error: err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, ReloadResponse{
-			ReleaseID:  releaseID,
-			DurationMs: time.Since(start).Milliseconds(),
-		})
-	})
-	mux.HandleFunc("POST /v1/rollback", func(w http.ResponseWriter, r *http.Request) {
-		var req RollbackRequest
-		if err := decodeOptionalJSON(r.Body, &req); err != nil {
-			writeJSON(w, http.StatusBadRequest, apiErrorResponse{Error: err.Error()})
-			return
-		}
-		start := time.Now()
-		releaseID, err := d.Rollback(r.Context(), req.ReleaseID)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, apiErrorResponse{Error: err.Error()})
 			return
@@ -151,15 +128,6 @@ func (c *Client) Status(ctx context.Context) (StatusResponse, error) {
 func (c *Client) Reload(ctx context.Context, req ReloadRequest) (ReloadResponse, error) {
 	var resp ReloadResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/reload", req, &resp); err != nil {
-		return ReloadResponse{}, err
-	}
-	return resp, nil
-}
-
-// Rollback 通知运行中的守护进程零停机回滚至指定或上一历史版本。
-func (c *Client) Rollback(ctx context.Context, releaseID string) (ReloadResponse, error) {
-	var resp ReloadResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/v1/rollback", RollbackRequest{ReleaseID: releaseID}, &resp); err != nil {
 		return ReloadResponse{}, err
 	}
 	return resp, nil

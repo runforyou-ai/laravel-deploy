@@ -29,7 +29,7 @@ func RenderSystemdUnit(cfg *config.Config, opt SystemdOptions) string {
 	}
 	configPath := opt.ConfigPath
 	if configPath == "" {
-		configPath = fmt.Sprintf("/srv/apps/%s/laravel-deploy.yaml", cfg.App)
+		configPath = fmt.Sprintf("/var/lib/laravel-deploy/%s/config.yaml", cfg.App)
 	}
 	stopTimeout := int((cfg.MaxShutdownTimeout() + 15*time.Second).Seconds())
 	if stopTimeout < 30 {

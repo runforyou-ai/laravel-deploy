@@ -24,21 +24,18 @@ func (c *Config) applyDefaults() {
 	} else if !filepath.IsAbs(c.PackagePath) {
 		c.PackagePath = filepath.Join(c.ConfigDir, c.PackagePath)
 	}
-	if c.DataDir == "" {
-		c.DataDir = filepath.Join(c.ConfigDir, "data")
-	} else if !filepath.IsAbs(c.DataDir) {
-		c.DataDir = filepath.Join(c.ConfigDir, c.DataDir)
+	if c.AppDir == "" {
+		c.AppDir = c.ConfigDir
+	} else if !filepath.IsAbs(c.AppDir) {
+		c.AppDir = filepath.Join(c.ConfigDir, c.AppDir)
 	}
-	if c.CurrentLink == "" {
-		c.CurrentLink = filepath.Join(c.ConfigDir, "current")
-	} else if !filepath.IsAbs(c.CurrentLink) {
-		c.CurrentLink = filepath.Join(c.ConfigDir, c.CurrentLink)
+	if c.StateDir == "" {
+		c.StateDir = filepath.Join(c.ConfigDir, ".laravel-deploy")
+	} else if !filepath.IsAbs(c.StateDir) {
+		c.StateDir = filepath.Join(c.ConfigDir, c.StateDir)
 	}
 	if c.EnvFile != "" && !filepath.IsAbs(c.EnvFile) {
 		c.EnvFile = filepath.Join(c.ConfigDir, c.EnvFile)
-	}
-	if c.KeepReleases == 0 {
-		c.KeepReleases = 5
 	}
 	if c.MaxDraining == 0 {
 		c.MaxDraining = 3
@@ -114,9 +111,6 @@ func (c *Config) Validate() error {
 	}
 	if c.Source == SourceGit && strings.TrimSpace(c.Git.URL) == "" {
 		return errors.New("git.url is required when source is git")
-	}
-	if c.KeepReleases < 1 {
-		return fmt.Errorf("keep_releases must be >= 1, got %d", c.KeepReleases)
 	}
 	if c.MaxDraining < 1 {
 		return fmt.Errorf("max_draining must be >= 1, got %d", c.MaxDraining)

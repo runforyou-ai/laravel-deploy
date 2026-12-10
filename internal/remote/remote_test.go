@@ -71,9 +71,8 @@ func newTestDeployConfig(t *testing.T) (*config.Config, string) {
 		Source:              config.SourcePackage,
 		Executable:          "app",
 		PackagePath:         filepath.Join(dir, "demo-app.pkg"),
-		DataDir:             filepath.Join(dir, "data"),
-		CurrentLink:         filepath.Join(dir, "current"),
-		KeepReleases:        5,
+		AppDir:              filepath.Join(dir, "www"),
+		StateDir:            filepath.Join(dir, "state"),
 		MaxDraining:         3,
 		MemoryCheckInterval: config.Duration(10 * time.Second),
 		ConfigDir:           dir,
@@ -123,7 +122,8 @@ func newTestDeployConfig(t *testing.T) (*config.Config, string) {
 		Target: config.TargetConfig{
 			Host:        "deploy@10.0.0.2",
 			SSHPort:     22,
-			RemoteDir:   "/srv/apps/demo-app",
+			RemoteDir:   "/var/www/demo-app",
+			StateDir:    "/var/lib/laravel-deploy/demo-app",
 			ServiceUser: "appuser",
 			UseSudo:     true,
 			DeployBin:   "/usr/local/bin/laravel-deploy",
@@ -137,11 +137,11 @@ func TestRenderSystemdUnit(t *testing.T) {
 	cfg, _ := newTestDeployConfig(t)
 	unit := RenderSystemdUnit(cfg, SystemdOptions{
 		DeployBin:  "/usr/local/bin/laravel-deploy",
-		ConfigPath: "/srv/apps/demo-app/laravel-deploy.yaml",
+		ConfigPath: "/var/lib/laravel-deploy/demo-app/config.yaml",
 		User:       "appuser",
 	})
 	// MaxShutdownTimeout 为 schedule 的 5m，加 15s 为 315s。
-	for _, want := range []string{"Type=notify", "WatchdogSec=30s", "Delegate=yes", "OOMScoreAdjust=-500", "TimeoutStopSec=315s", "User=appuser", "ExecReload=/usr/local/bin/laravel-deploy reload -c /srv/apps/demo-app/laravel-deploy.yaml"} {
+	for _, want := range []string{"Type=notify", "WatchdogSec=30s", "Delegate=yes", "OOMScoreAdjust=-500", "TimeoutStopSec=315s", "User=appuser", "ExecReload=/usr/local/bin/laravel-deploy reload -c /var/lib/laravel-deploy/demo-app/config.yaml"} {
 		if !strings.Contains(unit, want) {
 			t.Fatalf("systemd unit missing %q:\n%s", want, unit)
 		}
@@ -177,11 +177,12 @@ func TestDeployerInitPackageDeployAndRestart(t *testing.T) {
 	joinedSSH := strings.Join(cmds, "\n")
 	for _, want := range []string{
 		"useradd --system",
-		"sudo mkdir -p '/srv/apps/demo-app' '/srv/apps/demo-app/data'",
-		"sudo chown -R 'appuser':'appuser' '/srv/apps/demo-app'",
+		"sudo mkdir -p '/var/www/demo-app' '/var/lib/laravel-deploy/demo-app'",
+		"sudo chown -R 'appuser':'appuser' '/var/www/demo-app'",
+		"sudo chown -R 'appuser':'appuser' '/var/lib/laravel-deploy/demo-app'",
 		"sudo install -m 0755 '/tmp/laravel-deploy-deploy-demo-app.bin' '/usr/local/bin/laravel-deploy'",
-		"sudo chown 'appuser':'appuser' '/srv/apps/demo-app/demo-app.env.new'",
-		"sudo chmod 0600 '/srv/apps/demo-app/demo-app.env.new'",
+		"sudo chown 'appuser':'appuser' '/var/www/demo-app/.env.new'",
+		"sudo chmod 0600 '/var/www/demo-app/.env.new'",
 		"sudo systemctl daemon-reload",
 		"sudo systemctl enable 'demo-app.service'",
 	} {
@@ -198,10 +199,10 @@ func TestDeployerInitPackageDeployAndRestart(t *testing.T) {
 	}
 
 	runner.sshCalls = nil
-	if err := d.RemoteExec(ctx, cfg, "", "", []string{"migrate"}); err != nil {
+	if err := d.RemoteExec(ctx, cfg, "", []string{"migrate"}); err != nil {
 		t.Fatalf("RemoteExec failed: %v", err)
 	}
-	if len(runner.sshCalls) != 1 || !strings.Contains(runner.sshCalls[0].cmd, "sudo -u 'appuser' '/usr/local/bin/laravel-deploy' exec") {
+	if len(runner.sshCalls) != 1 || !strings.Contains(runner.sshCalls[0].cmd, "sudo -u 'appuser' '/usr/local/bin/laravel-deploy' exec -c '/var/lib/laravel-deploy/demo-app/config.yaml'") {
 		t.Fatalf("expected RemoteExec to run as service_user appuser, got %+v", runner.sshCalls)
 	}
 
@@ -250,7 +251,7 @@ func TestDeployerMultiHostDeclaredOrderRolloutTrimAndTargeting(t *testing.T) {
 
 	uploadedYAMLByHost := make(map[string]string)
 	for _, up := range runner.uploads {
-		if strings.HasSuffix(up.remotePath, "demo-app-yaml.tmp") || strings.HasSuffix(up.remotePath, "laravel-deploy.yaml.new") {
+		if strings.HasSuffix(up.remotePath, "demo-app-yaml.tmp") || strings.HasSuffix(up.remotePath, "config.yaml.new") {
 			uploadedYAMLByHost[up.host] = up.content
 		}
 	}
@@ -266,7 +267,7 @@ func TestDeployerMultiHostDeclaredOrderRolloutTrimAndTargeting(t *testing.T) {
 
 	// 验证未指定节点时默认选中 primary 节点（web-1）。
 	runner.sshCalls = nil
-	if err := d.RemoteExec(ctx, cfg, "", "", []string{"route:list"}); err != nil {
+	if err := d.RemoteExec(ctx, cfg, "", []string{"route:list"}); err != nil {
 		t.Fatal(err)
 	}
 	if len(runner.sshCalls) != 1 || runner.sshCalls[0].host != "deploy@10.0.0.11" {
@@ -315,7 +316,7 @@ func TestDeployerGitSource(t *testing.T) {
 	joined := strings.Join(cmds, "\n")
 	for _, want := range []string{
 		"sudo systemctl start 'demo-app.service'",
-		"sudo -u 'appuser' '/usr/local/bin/laravel-deploy' reload -c '/srv/apps/demo-app/laravel-deploy.yaml' --ref 'v1.2.3'",
+		"sudo -u 'appuser' '/usr/local/bin/laravel-deploy' reload -c '/var/lib/laravel-deploy/demo-app/config.yaml' --ref 'v1.2.3'",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("Git Deploy missing ssh command %q:\n%s", want, joined)
@@ -406,7 +407,7 @@ func TestEnvPushAndPull(t *testing.T) {
 	cfg, dir := newTestDeployConfig(t)
 	runner := &fakeRunner{
 		sshHandler: func(_ config.TargetConfig, cmd string, stdout, _ io.Writer) error {
-			if strings.Contains(cmd, "cat '/srv/apps/demo-app/demo-app.env'") {
+			if strings.Contains(cmd, "cat '/var/www/demo-app/.env'") {
 				_, _ = stdout.Write([]byte("APP_KEY=secret\n"))
 			}
 			return nil

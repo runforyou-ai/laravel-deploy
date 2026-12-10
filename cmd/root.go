@@ -152,7 +152,6 @@ func newRootCmd(logOut io.Writer) *cobra.Command {
 		newPackCmd(opts),
 		newServeCmd(opts),
 		newReloadCmd(opts),
-		newRollbackCmd(opts),
 		newStatusCmd(opts),
 		newExecCmd(opts),
 		newRunCmd(opts),

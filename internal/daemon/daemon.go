@@ -28,10 +28,11 @@ type Daemon struct {
 	workerMgr   *rollout.WorkerManager
 	scheduleMgr *rollout.ScheduleManager
 
-	mu        sync.Mutex
-	state     *State
-	readyCh   chan struct{}
-	readyOnce sync.Once
+	mu                  sync.Mutex
+	state               *State
+	activatingReleaseID string
+	readyCh             chan struct{}
+	readyOnce           sync.Once
 
 	deployMu sync.Mutex
 }
@@ -270,49 +271,6 @@ func (d *Daemon) Reload(ctx context.Context, req ReloadRequest) (string, error) 
 	return res.Meta.ReleaseID, nil
 }
 
-// Rollback 零停机回滚至指定 releaseID 或最近一次历史版本，仅执行服务切换步骤。
-func (d *Daemon) Rollback(ctx context.Context, releaseID string) (string, error) {
-	d.deployMu.Lock()
-	defer d.deployMu.Unlock()
-
-	if d.sup.DrainingCount() >= d.cfg.MaxDraining {
-		return "", fmt.Errorf("too many draining instances (%d >= max_draining %d), retry later", d.sup.DrainingCount(), d.cfg.MaxDraining)
-	}
-
-	targetID := releaseID
-	if targetID == "" {
-		d.mu.Lock()
-		for _, rec := range d.state.History {
-			if rec.ReleaseID != d.state.CurrentReleaseID {
-				targetID = rec.ReleaseID
-				break
-			}
-		}
-		d.mu.Unlock()
-		if targetID == "" {
-			return "", errors.New("no previous release available to rollback")
-		}
-	}
-
-	res, err := process.ExistingRelease(d.cfg.ReleasesDir(), targetID)
-	if err != nil {
-		return "", fmt.Errorf("rollback release %q unavailable: %w", targetID, err)
-	}
-	if err := d.prepareLinks(res.ReleaseDir); err != nil {
-		return "", err
-	}
-
-	_ = process.NotifyReloading()
-	defer func() {
-		_ = process.NotifyReady()
-	}()
-
-	if err := d.switchToRelease(ctx, res, "", true); err != nil {
-		return "", err
-	}
-	return res.Meta.ReleaseID, nil
-}
-
 func (d *Daemon) prepareLinks(releaseDir string) error {
 	return process.PrepareReleaseLinks(
 		releaseDir,
@@ -339,6 +297,15 @@ func (d *Daemon) rotateForRSS(inst *process.Instance, svc config.ServiceConfig) 
 }
 
 func (d *Daemon) switchToRelease(ctx context.Context, res process.ReleaseResult, pkgPath string, skipRun bool) error {
+	d.mu.Lock()
+	d.activatingReleaseID = res.Meta.ReleaseID
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		d.activatingReleaseID = ""
+		d.mu.Unlock()
+	}()
+
 	for idx, step := range d.cfg.EffectiveRollout() {
 		switch {
 		case len(step.Run) > 0:
@@ -364,19 +331,12 @@ func (d *Daemon) switchToRelease(ctx context.Context, res process.ReleaseResult,
 		}
 	}
 
-	if err := process.UpdateCurrentLink(d.cfg.CurrentLink, res.ReleaseDir); err != nil {
+	if err := process.UpdatePublicLink(d.cfg.AppDir, res.ReleaseDir); err != nil {
 		return err
 	}
 
 	d.mu.Lock()
-	recordRelease(d.state, ReleaseRecord{
-		ReleaseID:   res.Meta.ReleaseID,
-		Source:      res.Meta.Source,
-		GitHash:     res.Meta.GitHash,
-		GitRef:      res.Meta.GitRef,
-		PackagePath: pkgPath,
-		DeployedAt:  time.Now().UTC(),
-	})
+	recordRelease(d.state, res.Meta.ReleaseID, pkgPath, time.Now().UTC())
 	stateCopy := *d.state
 	d.mu.Unlock()
 
@@ -406,7 +366,7 @@ func (d *Daemon) rolloutModeGroup(ctx context.Context, mode string, names []stri
 	}
 }
 
-// Status 返回当前守护进程、发布历史与所有实例的实时快照。
+// Status 返回当前守护进程与所有实例的实时快照。
 func (d *Daemon) Status() StatusResponse {
 	d.mu.Lock()
 	st := *d.state
@@ -432,7 +392,6 @@ func (d *Daemon) Status() StatusResponse {
 		DrainingCount:    d.sup.DrainingCount(),
 		UpdatedAt:        updatedAt,
 		Services:         services,
-		History:          st.History,
 	}
 }
 
@@ -445,9 +404,12 @@ func (d *Daemon) pruneReleases() {
 	if d.state != nil && d.state.CurrentReleaseID != "" {
 		protected[d.state.CurrentReleaseID] = struct{}{}
 	}
+	if d.activatingReleaseID != "" {
+		protected[d.activatingReleaseID] = struct{}{}
+	}
 	d.mu.Unlock()
 
-	removed, err := process.Prune(d.cfg.ReleasesDir(), d.cfg.KeepReleases, protected)
+	removed, err := process.Prune(d.cfg.ReleasesDir(), protected)
 	if err != nil {
 		slog.Warn("daemon: prune old releases failed", "error", err)
 		return
@@ -468,19 +430,18 @@ func (d *Daemon) sortedServiceNames(mode string) []string {
 	return names
 }
 
-// Exec 使用活跃版本（或指定 releaseID）的解压目录及环境变量同步执行应用命令。
-func Exec(ctx context.Context, cfg *config.Config, releaseID string, args []string) error {
+// Exec 使用当前活跃版本的解压目录及环境变量同步执行应用命令。
+func Exec(ctx context.Context, cfg *config.Config, args []string) error {
 	var res process.ReleaseResult
 	var err error
 
-	if releaseID == "" {
-		st, loadErr := loadState(cfg.StateFile())
-		if loadErr != nil {
-			return loadErr
-		}
-		if st != nil && st.CurrentReleaseID != "" {
-			releaseID = st.CurrentReleaseID
-		}
+	st, loadErr := loadState(cfg.StateFile())
+	if loadErr != nil {
+		return loadErr
+	}
+	var releaseID string
+	if st != nil && st.CurrentReleaseID != "" {
+		releaseID = st.CurrentReleaseID
 	}
 
 	if releaseID != "" {

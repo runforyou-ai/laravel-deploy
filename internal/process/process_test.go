@@ -56,58 +56,66 @@ func TestExtractReusePruneAndSharedLinks(t *testing.T) {
 		t.Fatalf("Extract 2 should reuse release: res=%+v err=%v", second, err)
 	}
 
-	envFile := filepath.Join(dataRoot, "demo.env")
+	appDir := t.TempDir()
+	envFile := filepath.Join(appDir, ".env")
 	if err := os.WriteFile(envFile, []byte("APP_ENV=production\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := PrepareReleaseLinks(first.ReleaseDir, filepath.Join(dataRoot, "shared"), envFile, []string{"storage"}, true, true); err != nil {
+	if err := PrepareReleaseLinks(first.ReleaseDir, appDir, envFile, []string{"storage"}, true, true); err != nil {
 		t.Fatalf("PrepareReleaseLinks failed: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(first.ReleaseDir, "storage", "logs", "laravel.log"), []byte("hello"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if sharedLog, err := os.ReadFile(filepath.Join(dataRoot, "shared", "storage", "logs", "laravel.log")); err != nil || string(sharedLog) != "hello" {
+	if sharedLog, err := os.ReadFile(filepath.Join(appDir, "storage", "logs", "laravel.log")); err != nil || string(sharedLog) != "hello" {
 		t.Fatalf("shared storage link failed: %q err=%v", sharedLog, err)
 	}
 	if envData, err := os.ReadFile(filepath.Join(first.ReleaseDir, ".env")); err != nil || string(envData) != "APP_ENV=production\n" {
 		t.Fatalf("symlink .env failed: %q err=%v", envData, err)
 	}
 
-	curLink := filepath.Join(dataRoot, "current")
-	if err := UpdateCurrentLink(curLink, first.ReleaseDir); err != nil {
+	if err := UpdatePublicLink(appDir, first.ReleaseDir); err != nil {
 		t.Fatal(err)
 	}
-	if resolved, err := os.Readlink(curLink); err != nil || resolved != first.ReleaseDir {
-		t.Fatalf("unexpected current link: %q err=%v", resolved, err)
+	pubLink := filepath.Join(appDir, "public")
+	if resolved, err := os.Readlink(pubLink); err != nil || resolved != filepath.Join(first.ReleaseDir, "public") {
+		t.Fatalf("unexpected public link: %q err=%v", resolved, err)
 	}
 
-	for _, item := range []struct {
-		id string
-		at time.Time
-	}{
-		{"old-1", time.Now().Add(-4 * time.Hour)},
-		{"old-2", time.Now().Add(-2 * time.Hour)},
-		{"keep-protected", time.Now().Add(-5 * time.Hour)},
-	} {
-		dir := filepath.Join(releasesDir, item.id)
+	// 验证真实存在的本地 public 目录保持原地不动。
+	localDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(localDir, "public"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdatePublicLink(localDir, first.ReleaseDir); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(filepath.Join(localDir, "public")); err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected real directory public to remain untouched, mode=%v err=%v", fi.Mode(), err)
+	}
+
+	for _, id := range []string{"old-1", "old-2", "keep-protected"} {
+		dir := filepath.Join(releasesDir, id)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		b, _ := json.Marshal(project.PackageMeta{ReleaseID: item.id, Binary: "app", BuiltAt: item.at})
-		if err := os.WriteFile(filepath.Join(dir, project.MetaFileName), b, 0o644); err != nil {
-			t.Fatal(err)
-		}
 	}
 
-	removed, err := Prune(releasesDir, 2, map[string]struct{}{"keep-protected": {}})
+	removed, err := Prune(releasesDir, map[string]struct{}{
+		"keep-protected": {},
+		meta.ReleaseID:   {},
+	})
 	if err != nil {
 		t.Fatalf("Prune failed: %v", err)
 	}
-	if len(removed) != 1 || removed[0] != "old-1" {
-		t.Fatalf("unexpected removed releases: %v", removed)
+	if len(removed) != 2 {
+		t.Fatalf("expected 2 old releases removed, got %v", removed)
 	}
 	if _, err := os.Stat(filepath.Join(releasesDir, "keep-protected")); err != nil {
 		t.Fatalf("protected release removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(releasesDir, meta.ReleaseID)); err != nil {
+		t.Fatalf("active release removed: %v", err)
 	}
 }
 

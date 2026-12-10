@@ -10,12 +10,11 @@ import (
 
 func newExecCmd(opts *rootOptions) *cobra.Command {
 	var rf remoteFlags
-	var releaseID string
 
 	cmd := &cobra.Command{
 		Use:     "exec [flags] -- <args...>",
 		GroupID: "core",
-		Short:   "在当前或指定版本目录与环境变量下运行子命令",
+		Short:   "在当前活跃版本目录与环境变量下运行子命令",
 		Args:    cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, targetName, err := opts.loadAutoTargetConfig(rf.target)
@@ -23,9 +22,9 @@ func newExecCmd(opts *rootOptions) *cobra.Command {
 				return err
 			}
 			if targetName != "" {
-				err = opts.newDeployer(cmd.OutOrStdout()).RemoteExec(cmd.Context(), cfg, rf.host, releaseID, args)
+				err = opts.newDeployer(cmd.OutOrStdout()).RemoteExec(cmd.Context(), cfg, rf.host, args)
 			} else {
-				err = daemon.Exec(cmd.Context(), cfg, releaseID, args)
+				err = daemon.Exec(cmd.Context(), cfg, args)
 			}
 			if err != nil {
 				var exitErr *exec.ExitError
@@ -38,6 +37,5 @@ func newExecCmd(opts *rootOptions) *cobra.Command {
 		},
 	}
 	rf.bind(cmd)
-	cmd.Flags().StringVar(&releaseID, "release", "", "指定版本标识")
 	return cmd
 }

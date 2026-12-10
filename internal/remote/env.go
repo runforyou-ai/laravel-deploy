@@ -12,7 +12,7 @@ import (
 	"github.com/runforyou-ai/laravel-deploy/internal/config"
 )
 
-// PushEnv 将本地环境变量文件上传到全部或指定远端节点，并以 0600 权限落盘至 <remote_dir>/<app>.env。
+// PushEnv 将本地环境变量文件上传到全部或指定远端节点，并以 0600 权限落盘至 <remote_dir>/.env。
 func (d *Deployer) PushEnv(ctx context.Context, cfg *config.Config, hostFilter, localPath string) error {
 	return forEachHost(cfg, hostFilter, "env push", func(hostCfg *config.Config, h config.ResolvedHost) error {
 		srcPath := resolveLocalEnvSource(hostCfg, localPath)
@@ -29,7 +29,7 @@ func (d *Deployer) PushEnv(ctx context.Context, cfg *config.Config, hostFilter, 
 
 		remoteEnv := remoteEnvPath(hostCfg)
 		return d.step(fmt.Sprintf("推送环境变量到节点 %s (%s -> %s)", h.Name, srcPath, remoteEnv), func() error {
-			if err := runSSHChecked(ctx, d.Runner, hostCfg.Target, ensureRemoteUserAndDirsCmd(hostCfg.Target, false)); err != nil {
+			if err := runSSHChecked(ctx, d.Runner, hostCfg.Target, ensureRemoteUserAndDirsCmd(hostCfg.Target, "")); err != nil {
 				return fmt.Errorf("prepare remote user and dir: %w", err)
 			}
 			return d.uploadAndPromoteFile(ctx, hostCfg.Target, srcPath, remoteEnv, 0o600, hostCfg.App+"-env-push")

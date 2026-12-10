@@ -5,9 +5,9 @@
 
 `laravel-deploy` 是一个单二进制部署与进程托管工具，将零停机发布能力与 Ubuntu `systemd` 结合，覆盖 **Laravel Go**、**Laravel Rust** 与 **Laravel PHP（FrankenPHP + Octane）** 应用。
 
-每台目标 Ubuntu 机器上由 `systemd` 托管一个 `laravel-deploy serve` 守护进程，对外监听固定端口对接上游负载均衡或反向代理，对内托管 `web`、`worker`、`schedule` 子进程，并管理隔离的版本目录与跨版本共享目录。
+每台目标 Ubuntu 机器上由 `systemd` 托管一个 `laravel-deploy serve` 守护进程，对外监听固定端口对接上游负载均衡或反向代理，对内托管 `web`、`worker`、`schedule` 子进程。应用根目录（默认 `/var/www/<app>`）保持标准 Laravel 目录形态，仅存放 `.env`、`storage/` 与指向当前活跃版本 `public/` 的原子软链；版本目录与运行状态单独存放在 `/var/lib/laravel-deploy/<app>`。
 
-开发与发布侧通过本机（macOS Apple Silicon）单一 `laravel-deploy` CLI 完成完整工作流：一行安装、交互式初始化配置、环境体检、SSH 分发打包、健康检查、原子流量切换、多机滚动发布与快速回滚。
+开发与发布侧通过本机（macOS Apple Silicon）单一 `laravel-deploy` CLI 完成完整工作流：一行安装、交互式初始化配置、环境体检、SSH 分发打包、健康检查、原子流量切换、自动清理已排空旧版本、多机滚动发布与远程运维。
 
 
 ## 快速上手
@@ -66,7 +66,7 @@ services:
 
 ```yaml
 host: deploy@10.0.0.11
-remote_dir: /srv/apps/my-app
+remote_dir: /var/www/my-app
 service_user: appuser
 use_sudo: true
 deploy_bin: /usr/local/bin/laravel-deploy
@@ -86,13 +86,34 @@ laravel-deploy doctor
 laravel-deploy deploy
 ```
 
-当目标目录仅有一套环境或在配置中设置了 `default_target` 时，`deploy`、`status`、`logs`、`rollback`、`exec` 等命令自动命中默认目标，多环境场景使用 `-t <target>` 切换目标。
+当目标目录仅有一套环境或在配置中设置了 `default_target` 时，`deploy`、`status`、`logs`、`exec` 等命令自动命中默认目标，多环境场景使用 `-t <target>` 切换目标。
 
-发布全新 Ubuntu 节点时，守护进程会先自动创建 `service_user` 与目录结构、探测远端 `amd64`/`arm64` 架构并从本机缓存分发同版本 `laravel-deploy` 二进制、同步裁剪后的配置并启用 `systemd` unit，随后无缝进入首次上线流程。
+发布全新 Ubuntu 节点时，守护进程会先自动创建 `service_user`、应用根目录 `/var/www/<app>` 与运行态目录 `/var/lib/laravel-deploy/<app>`，探测远端 `amd64`/`arm64` 架构并从本机缓存分发同版本 `laravel-deploy` 二进制、同步配置并启用 `systemd` unit，随后无缝进入首次上线流程。
 
-在发布构建与切换阶段，`laravel-deploy` 在本地完成构建打包为单文件 `.pkg` 并上传（`source: git` 模式则在远端隔离版本目录拉取分支与构建），自动挂载 `shared_dirs`；随后在临时回环端口拉起新版本 `web` 并探活，收到 `2xx` 后将全部新流量原子切换至新版本，同时在后台等待旧版本排空在途请求后优雅退出。若新版本启动失败或健康检查超时，本次发布立即中止并返回非零退出码，线上流量继续由当前健康版本承接。
+在发布构建与切换阶段，`laravel-deploy` 在本地完成构建打包为单文件 `.pkg` 并上传（`source: git` 模式则在远端隔离版本目录拉取分支与构建），自动将应用目录中的持久化目录挂载到新版本目录；随后在临时回环端口拉起新版本 `web` 并探活，收到 `2xx` 后将全部新流量与应用目录中的 `public` 软链原子切换至新版本。
+
+切换完成后，守护进程在后台等待旧版本排空全部在途请求后优雅停止旧实例，并立即删除已排空的旧版本目录，保持运行态目录整洁。若新版本启动失败或健康检查超时，本次发布立即中止并返回非零退出码，线上流量继续由当前健康版本承接。
 
 运行 `laravel-deploy help` 或 `laravel-deploy help <command>` 可查看完整选项；传入 `-v` 或 `--verbose` 可输出完整底层调试日志。
+
+### 目录分层与磁盘清理
+
+服务器端明确区分应用根目录与内部运行态目录：
+
+```text
+/var/www/my-app/                 # 应用根目录（remote_dir，默认 /var/www/<app>）
+├── .env                         # 生产环境变量（0600）
+├── storage/                     # 持久化共享目录（shared_dirs）
+└── public -> /var/lib/laravel-deploy/my-app/releases/<active>/public
+
+/var/lib/laravel-deploy/my-app/  # 运行态目录（state_dir，默认 /var/lib/laravel-deploy/<app>）
+├── config.yaml                  # 同步后的服务编排配置
+├── app.pkg                      # 当前版本包（供服务器重启后自恢复）
+├── state.json / admin.json      # 守护进程活跃状态与本地管理端点
+└── releases/<active>/           # 当前活跃版本二进制与资产
+```
+
+每次切换成功且旧实例完成请求排空与任务收尾后，守护进程立即自动删除旧版本目录，仅保留当前活跃版本以及正在执行中的任务所引用的目录。
 
 ### 自定义健康检查与流式响应
 
@@ -123,7 +144,7 @@ services:
 services:
   queue-default:
     mode: worker
-    command: ["php-cli", "artisan", "queue:work", "--queue=default", "--tries=3"]
+    command: ["php-cli", "artisan", "queue:work", "--queue=default", "--tries=3", "--max-time=3600"]
     restart_command: ["php-cli", "artisan", "queue:restart"]
     replicas: 5
     min_ready: 2s
@@ -153,7 +174,7 @@ services:
 
 当未配置 `rollout` 时，发布按 `web` → `worker` → `schedule` 的默认顺序切换全部服务。通过在配置中声明 `rollout` 列表，可以显式编排命令步骤（`run`）、单个服务（`service`）以及整类模式（`mode`）的执行顺序。
 
-其中 `run` 步骤支持通过 `on` 指定执行节点范围：`on: primary`（默认值）仅在多机拓扑的主节点运行，适合执行数据库迁移；`on: all` 在目标下的全部节点运行。执行 `rollback` 时仅按配置顺序执行服务切换步骤。
+其中 `run` 步骤支持通过 `on` 指定执行节点范围：`on: primary`（默认值）仅在多机拓扑的主节点运行，适合执行数据库迁移；`on: all` 在目标下的全部节点运行。
 
 ```yaml
 rollout:
@@ -201,7 +222,7 @@ services:
 在 `deploy/targets/<target>/laravel-deploy.yaml` 中使用 `hosts` 列表可以声明多台服务器及其承担的服务角色：
 
 ```yaml
-remote_dir: /srv/apps/my-app
+remote_dir: /var/www/my-app
 service_user: appuser
 use_sudo: true
 deploy_bin: /usr/local/bin/laravel-deploy
@@ -230,7 +251,7 @@ hosts:
     services: [queue-high, schedule]
 ```
 
-执行 `deploy` 时，`laravel-deploy` 严格按照 `hosts` 声明的顺序逐台滚动推进，并自动按节点分配的 `services` 裁剪发送到各机器的配置内容与 `rollout` 步骤。借助 `--host <name>` 参数可以对单个指定节点独立执行发布、状态查询、日志跟踪或版本回滚。
+执行 `deploy` 时，`laravel-deploy` 严格按照 `hosts` 声明的顺序逐台滚动推进，并自动按节点分配的 `services` 裁剪发送到各机器的配置内容与 `rollout` 步骤。借助 `--host <name>` 参数可以对单个指定节点独立执行发布、状态查询或日志跟踪。
 
 ### 同一项目部署多套实例
 
@@ -240,7 +261,7 @@ hosts:
 # deploy/targets/site-a/laravel-deploy.yaml
 app: my-app-site-a
 host: deploy@10.0.0.11
-remote_dir: /srv/apps/my-app-site-a
+remote_dir: /var/www/my-app-site-a
 service_user: my-app-site-a
 use_sudo: true
 env_file: .env
@@ -253,7 +274,7 @@ overrides:
 # deploy/targets/site-b/laravel-deploy.yaml
 app: my-app-site-b
 host: deploy@10.0.0.11
-remote_dir: /srv/apps/my-app-site-b
+remote_dir: /var/www/my-app-site-b
 service_user: my-app-site-b
 use_sudo: true
 env_file: .env
@@ -262,7 +283,7 @@ overrides:
     listen: 127.0.0.1:8082
 ```
 
-当多套实例部署在同一台 Ubuntu 主机时，通过目标文件内的 `app` 覆盖各自的 `systemd` unit 名称，并配置独立的 `remote_dir`、`service_user` 与 `overrides.web.listen`，即可由上游反向代理按域名分流到各自监听端口；在 `source: git` 模式下也可设置 `git_branch` 为不同实例指定默认跟踪分支。
+当多套实例部署在同一台 Ubuntu 主机时，通过目标文件内的 `app` 覆盖各自的 `systemd` unit 名称及 `/var/lib/laravel-deploy/<app>` 状态目录，并配置独立的 `remote_dir`、`service_user` 与 `overrides.web.listen`，即可由上游反向代理按域名分流到各自监听端口；在 `source: git` 模式下也可设置 `git_branch` 为不同实例指定默认跟踪分支。
 
 发布与日常运维按目标名隔离操作，同时支持逗号列表或 `--all` 顺次发布多套实例（`source: package` 模式下本机仅构建打包一次并复用到全部目标）：
 
@@ -297,14 +318,13 @@ laravel-deploy logs [-t prod] [--host worker-1] -f -n 200
 laravel-deploy exec [-t prod] [--host web-1] -- route:list
 laravel-deploy run migrate [-t prod] [--host web-1]
 laravel-deploy reload [-t prod] [--host web-1] [--ref main]
-laravel-deploy rollback [-t prod] [--host web-1] [--release <id>]
 laravel-deploy restart [-t prod] [--host web-1]
 ```
 
 本机自升级、打包、单机托管与辅助工具：
 
 ```shell
-laravel-deploy upgrade [--version v0.3.0] [--force]
+laravel-deploy upgrade [--version v0.4.0] [--force]
 laravel-deploy pack [-c laravel-deploy.yaml] [-o app.pkg]
 laravel-deploy serve [-c laravel-deploy.yaml]
 laravel-deploy render [-t prod]

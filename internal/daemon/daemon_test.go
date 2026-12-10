@@ -331,12 +331,16 @@ func TestDaemonEndToEndGoCustomRolloutAndZeroDowntime(t *testing.T) {
 	rootDir := t.TempDir()
 
 	pkgPath := filepath.Join(rootDir, "fixture.pkg")
-	envPath := filepath.Join(rootDir, ".env")
-	currentLink := filepath.Join(rootDir, "current")
+	appDir := filepath.Join(rootDir, "www")
+	stateDir := filepath.Join(rootDir, "state")
+	envPath := filepath.Join(appDir, ".env")
 	migrateMarker := filepath.Join(rootDir, "migrate.log")
 	workerLog := filepath.Join(rootDir, "worker.log")
 	residentLog := filepath.Join(rootDir, "resident.log")
 
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(envPath, []byte("CUSTOM_SECRET=prod-secret-42\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -349,11 +353,10 @@ func TestDaemonEndToEndGoCustomRolloutAndZeroDowntime(t *testing.T) {
 		Source:              config.SourcePackage,
 		Executable:          "app",
 		PackagePath:         pkgPath,
-		DataDir:             filepath.Join(rootDir, "data"),
-		CurrentLink:         currentLink,
+		AppDir:              appDir,
+		StateDir:            stateDir,
 		EnvFile:             envPath,
 		SharedDirs:          []string{"storage"},
-		KeepReleases:        5,
 		MaxDraining:         3,
 		MemoryCheckInterval: config.Duration(10 * time.Second),
 		ConfigDir:           rootDir,
@@ -443,9 +446,9 @@ func TestDaemonEndToEndGoCustomRolloutAndZeroDowntime(t *testing.T) {
 		t.Fatalf("unexpected v1 /version response: %q", bodyBytes)
 	}
 
-	curTarget1, err := os.Readlink(currentLink)
-	if err != nil || filepath.Base(curTarget1) != v1Meta.ReleaseID {
-		t.Fatalf("unexpected current link for v1: %q err=%v", curTarget1, err)
+	pubTarget1, err := os.Readlink(filepath.Join(appDir, "public"))
+	if err != nil || pubTarget1 != filepath.Join(cfg.ReleasesDir(), v1Meta.ReleaseID, "public") {
+		t.Fatalf("unexpected public link for v1: %q err=%v", pubTarget1, err)
 	}
 
 	// 建立跨版本 SSE 长连接，同时压测热切换到 v2。
@@ -513,6 +516,22 @@ func TestDaemonEndToEndGoCustomRolloutAndZeroDowntime(t *testing.T) {
 		t.Fatalf("expected 0 failed requests during reload, got %d", loadFail.Load())
 	}
 
+	// 验证排空结束后 v1 旧版本目录已被自动删除，且 public 软链原子切换至 v2。
+	pubTarget2, err := os.Readlink(filepath.Join(appDir, "public"))
+	if err != nil || pubTarget2 != filepath.Join(cfg.ReleasesDir(), v2Meta.ReleaseID, "public") {
+		t.Fatalf("unexpected public link for v2: %q err=%v", pubTarget2, err)
+	}
+	pruneDeadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(cfg.ReleasesDir(), v1Meta.ReleaseID)); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(pruneDeadline) {
+			t.Fatalf("expected v1 release dir %s to be deleted after drain", v1Meta.ReleaseID)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
 	// 验证坏包 rollout run (migrate) 失败时保留线上 v2。
 	t.Setenv("FAIL_MIGRATE", "1")
 	_ = buildFixturePackage(t, srcDir, pkgPath, "v3-bad", "3333333", "asset-v3")
@@ -563,28 +582,14 @@ func TestDaemonEndToEndGoCustomRolloutAndZeroDowntime(t *testing.T) {
 		t.Fatal("web process was not recovered after kill")
 	}
 
-	// 验证回滚仅执行服务切换步骤，migrate 保持 v1 与 v2 两次记录。
-	migBeforeRB, _ := os.ReadFile(migrateMarker)
-	rbResp, err := client.Rollback(ctx, "")
-	if err != nil {
-		t.Fatalf("Rollback failed: %v", err)
-	}
-	if rbResp.ReleaseID != v1Meta.ReleaseID {
-		t.Fatalf("expected rollback to %s, got %s", v1Meta.ReleaseID, rbResp.ReleaseID)
-	}
-	migAfterRB, _ := os.ReadFile(migrateMarker)
-	if string(migAfterRB) != string(migBeforeRB) {
-		t.Fatalf("rollback should skip rollout.run steps:\nbefore:\n%s\nafter:\n%s", migBeforeRB, migAfterRB)
-	}
-
 	// 验证 Exec 透传子命令。
 	marker2 := filepath.Join(rootDir, "exec-migrate.log")
 	t.Setenv("MIGRATE_MARKER", marker2)
-	if err := Exec(ctx, cfg, "", []string{"migrate"}); err != nil {
+	if err := Exec(ctx, cfg, []string{"migrate"}); err != nil {
 		t.Fatalf("Exec failed: %v", err)
 	}
 	execOut, err := os.ReadFile(marker2)
-	if err != nil || !strings.HasPrefix(string(execOut), "v1|") {
+	if err != nil || !strings.HasPrefix(string(execOut), "v2|") {
 		t.Fatalf("unexpected Exec output: %q err=%v", execOut, err)
 	}
 
@@ -610,9 +615,8 @@ func TestDaemonParallelWorkersAndQueueRestartCommand(t *testing.T) {
 		Source:              config.SourcePackage,
 		Executable:          "app",
 		PackagePath:         pkgPath,
-		DataDir:             filepath.Join(rootDir, "data"),
-		CurrentLink:         filepath.Join(rootDir, "current"),
-		KeepReleases:        3,
+		AppDir:              filepath.Join(rootDir, "www"),
+		StateDir:            filepath.Join(rootDir, "state"),
 		MaxDraining:         10,
 		MemoryCheckInterval: config.Duration(10 * time.Second),
 		ConfigDir:           rootDir,
@@ -771,12 +775,11 @@ func TestDaemonPHPOctaneGitSourceAndSchedule(t *testing.T) {
 		Runtime:             config.RuntimePHP,
 		Source:              config.SourceGit,
 		Executable:          frankenphpBin,
-		DataDir:             filepath.Join(rootDir, "data"),
-		CurrentLink:         filepath.Join(rootDir, "current"),
+		AppDir:              filepath.Join(rootDir, "www"),
+		StateDir:            filepath.Join(rootDir, "state"),
 		EnvFile:             envPath,
 		SharedDirs:          []string{"storage"},
 		SymlinkEnv:          &symlinkTrue,
-		KeepReleases:        5,
 		MaxDraining:         3,
 		MemoryCheckInterval: config.Duration(10 * time.Second),
 		ConfigDir:           rootDir,
@@ -894,9 +897,8 @@ func TestDaemonRSSAutoZeroDowntimeRotation(t *testing.T) {
 		Source:              config.SourcePackage,
 		Executable:          "app",
 		PackagePath:         pkgPath,
-		DataDir:             filepath.Join(rootDir, "data"),
-		CurrentLink:         filepath.Join(rootDir, "current"),
-		KeepReleases:        3,
+		AppDir:              filepath.Join(rootDir, "www"),
+		StateDir:            filepath.Join(rootDir, "state"),
 		MaxDraining:         3,
 		MemoryCheckInterval: config.Duration(150 * time.Millisecond),
 		ConfigDir:           rootDir,

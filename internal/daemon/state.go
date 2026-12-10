@@ -12,25 +12,12 @@ import (
 	"github.com/natefinch/atomic"
 )
 
-const maxStateHistory = 20
-
-// ReleaseRecord 记录一次成功发布或回滚的版本信息。
-type ReleaseRecord struct {
-	ReleaseID   string    `json:"release_id"`
-	Source      string    `json:"source,omitempty"`
-	GitHash     string    `json:"git_hash,omitempty"`
-	GitRef      string    `json:"git_ref,omitempty"`
-	PackagePath string    `json:"package_path,omitempty"`
-	DeployedAt  time.Time `json:"deployed_at"`
-}
-
-// State 持久化记录当前活跃版本与近期发布历史。
+// State 持久化记录当前活跃版本信息。
 type State struct {
-	App              string          `json:"app"`
-	CurrentReleaseID string          `json:"current_release_id"`
-	CurrentPackage   string          `json:"current_package,omitempty"`
-	UpdatedAt        time.Time       `json:"updated_at"`
-	History          []ReleaseRecord `json:"history,omitempty"`
+	App              string    `json:"app"`
+	CurrentReleaseID string    `json:"current_release_id"`
+	CurrentPackage   string    `json:"current_package,omitempty"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 // AdminInfo 记录当前运行的守护进程本地管理接口地址与鉴权令牌。
@@ -63,25 +50,12 @@ func saveState(path string, st *State) error {
 	return writeFileAtomic(path, data, 0o644)
 }
 
-func recordRelease(st *State, rec ReleaseRecord) {
-	st.CurrentReleaseID = rec.ReleaseID
-	if rec.PackagePath != "" {
-		st.CurrentPackage = rec.PackagePath
+func recordRelease(st *State, releaseID, pkgPath string, deployedAt time.Time) {
+	st.CurrentReleaseID = releaseID
+	if pkgPath != "" {
+		st.CurrentPackage = pkgPath
 	}
-	st.UpdatedAt = rec.DeployedAt
-
-	filtered := make([]ReleaseRecord, 0, len(st.History)+1)
-	filtered = append(filtered, rec)
-	for _, old := range st.History {
-		if old.ReleaseID == rec.ReleaseID {
-			continue
-		}
-		filtered = append(filtered, old)
-		if len(filtered) >= maxStateHistory {
-			break
-		}
-	}
-	st.History = filtered
+	st.UpdatedAt = deployedAt
 }
 
 // LoadAdminInfo 读取本地运行中守护进程的管理连接信息。

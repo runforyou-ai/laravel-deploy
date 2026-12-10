@@ -39,8 +39,12 @@ func newRenderCmd(opts *rootOptions) *cobra.Command {
 			if deployBin == "" {
 				deployBin = renderCfg.Target.DeployBin
 			}
-			if configPathOpt == "" && renderCfg.Target.RemoteDir != "" {
-				configPathOpt = strings.TrimRight(renderCfg.Target.RemoteDir, "/") + "/laravel-deploy.yaml"
+			if configPathOpt == "" && targetName != "" {
+				stateDir := renderCfg.Target.StateDir
+				if stateDir == "" {
+					stateDir = "/var/lib/laravel-deploy/" + renderCfg.App
+				}
+				configPathOpt = strings.TrimRight(stateDir, "/") + "/config.yaml"
 			}
 			fmt.Fprint(cmd.OutOrStdout(), remote.RenderSystemdUnit(renderCfg, remote.SystemdOptions{
 				DeployBin:  deployBin,
@@ -53,6 +57,6 @@ func newRenderCmd(opts *rootOptions) *cobra.Command {
 	rf.bind(cmd)
 	cmd.Flags().StringVar(&user, "user", "", "覆盖 systemd 运行用户")
 	cmd.Flags().StringVar(&deployBin, "deploy-bin", "", "覆盖 laravel-deploy 可执行文件路径")
-	cmd.Flags().StringVar(&configPathOpt, "config-path", "", "覆盖 unit 中使用的 laravel-deploy.yaml 路径")
+	cmd.Flags().StringVar(&configPathOpt, "config-path", "", "覆盖 unit 中使用的远端 config.yaml 路径")
 	return cmd
 }

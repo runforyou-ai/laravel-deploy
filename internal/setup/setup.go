@@ -113,7 +113,7 @@ func DefaultOptions(d DetectedProject) Options {
 		Target:      "prod",
 		SSHHost:     "ubuntu@127.0.0.1",
 		Arch:        "amd64",
-		RemoteDir:   "/srv/apps/" + appName,
+		RemoteDir:   "/var/www/" + appName,
 		ServiceUser: "appuser",
 		UseSudo:     true,
 	}
@@ -170,8 +170,8 @@ func PromptInteractive(d DetectedProject, opts Options) (Options, error) {
 		return Options{}, err
 	}
 
-	if opts.RemoteDir == "" || opts.RemoteDir == "/srv/apps/"+initialApp {
-		opts.RemoteDir = "/srv/apps/" + opts.App
+	if opts.RemoteDir == "" || opts.RemoteDir == "/var/www/"+initialApp {
+		opts.RemoteDir = "/var/www/" + opts.App
 	}
 	if opts.Runtime == config.RuntimeRust && (opts.BinaryName == "" || opts.BinaryName == "app") && d.PackageName != "" {
 		opts.BinaryName = d.PackageName
@@ -270,7 +270,7 @@ func RenderProjectYAML(opts Options) []byte {
 		b.WriteString("source: package\n")
 		b.WriteString("shared_dirs:\n  - storage\n")
 	}
-	b.WriteString("keep_releases: 5\nmax_draining: 3\nmemory_check_interval: 10s\n")
+	b.WriteString("max_draining: 3\nmemory_check_interval: 10s\n")
 
 	if opts.Runtime == config.RuntimePHP {
 		gitURL := strings.TrimSpace(opts.GitURL)
@@ -502,7 +502,7 @@ func ensureGitignoreEntries(path string) (bool, error) {
 		return false, err
 	}
 	text := string(data)
-	entries := []string{"*.pkg", "deploy/targets/*/.env", "/data/", "/current"}
+	entries := []string{"*.pkg", "deploy/targets/*/.env", "/.laravel-deploy/"}
 	var missing []string
 	for _, entry := range entries {
 		if !strings.Contains(text, entry) {

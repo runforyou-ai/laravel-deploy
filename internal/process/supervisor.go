@@ -100,7 +100,7 @@ type Supervisor struct {
 func NewSupervisor(cfg *config.Config, onPrune func()) *Supervisor {
 	return &Supervisor{
 		cfg:      cfg,
-		logs:     NewLogManager(cfg.DataDir),
+		logs:     NewLogManager(cfg.StateDir),
 		onPrune:  onPrune,
 		active:   make(map[string][]*Instance),
 		draining: make(map[string]*Instance),

@@ -6,7 +6,6 @@ executable: /usr/local/bin/frankenphp
 shared_dirs:
   - storage
 symlink_env: true
-keep_releases: 5
 max_draining: 3
 
 git:

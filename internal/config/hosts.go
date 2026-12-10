@@ -24,18 +24,22 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 		if strings.TrimSpace(c.Target.Host) == "" {
 			return nil, errors.New("target host or hosts is required")
 		}
-		if strings.TrimSpace(c.Target.RemoteDir) == "" {
-			return nil, errors.New("target remote_dir is required")
-		}
 		if c.Target.SSHPort <= 0 || c.Target.SSHPort > 65535 {
 			return nil, fmt.Errorf("target ssh_port %d out of range", c.Target.SSHPort)
 		}
 		if filterName != "" && filterName != "default" {
 			return nil, fmt.Errorf("host %q not found in single-host target", filterName)
 		}
+		targetCopy := c.Target
+		if strings.TrimSpace(targetCopy.RemoteDir) == "" {
+			targetCopy.RemoteDir = "/var/www/" + c.App
+		}
+		if strings.TrimSpace(targetCopy.StateDir) == "" {
+			targetCopy.StateDir = "/var/lib/laravel-deploy/" + c.App
+		}
 		return []ResolvedHost{{
 			Name:     "default",
-			Target:   c.Target,
+			Target:   targetCopy,
 			Services: allServices,
 			Primary:  true,
 		}}, nil
@@ -73,10 +77,8 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 		if sshPort <= 0 || sshPort > 65535 {
 			return nil, fmt.Errorf("host %q ssh_port %d out of range", h.Name, sshPort)
 		}
-		remoteDir := cmp.Or(h.RemoteDir, c.Target.RemoteDir)
-		if strings.TrimSpace(remoteDir) == "" {
-			return nil, fmt.Errorf("host %q requires remote_dir", h.Name)
-		}
+		remoteDir := cmp.Or(h.RemoteDir, c.Target.RemoteDir, "/var/www/"+c.App)
+		stateDir := cmp.Or(h.StateDir, c.Target.StateDir, "/var/lib/laravel-deploy/"+c.App)
 
 		useSudo := c.Target.UseSudo
 		if h.UseSudo != nil {
@@ -112,6 +114,7 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 			SSHPort:     sshPort,
 			SSHKey:      cmp.Or(h.SSHKey, c.Target.SSHKey),
 			RemoteDir:   remoteDir,
+			StateDir:    stateDir,
 			ServiceUser: cmp.Or(h.ServiceUser, c.Target.ServiceUser),
 			UseSudo:     useSudo,
 			DeployBin:   cmp.Or(h.DeployBin, c.Target.DeployBin, "/usr/local/bin/laravel-deploy"),
@@ -205,15 +208,15 @@ func (c *Config) ConfigForHost(rh ResolvedHost) (*Config, error) {
 	return &clone, nil
 }
 
-// RenderRemoteYAML 生成部署到远程目录的独立 laravel-deploy.yaml 内容。
-func (c *Config) RenderRemoteYAML(remoteDir string, hasRemoteEnv bool) ([]byte, error) {
+// RenderRemoteYAML 生成部署到远端状态目录的独立 config.yaml 内容（应用根目录仅保留 .env、storage 与 public 软链）。
+func (c *Config) RenderRemoteYAML(appDir, stateDir string, hasRemoteEnv bool) ([]byte, error) {
 	remoteCfg := *c
 	remoteCfg.DefaultTarget = ""
-	remoteCfg.PackagePath = filepath.ToSlash(filepath.Join(remoteDir, c.App+".pkg"))
-	remoteCfg.DataDir = filepath.ToSlash(filepath.Join(remoteDir, "data"))
-	remoteCfg.CurrentLink = filepath.ToSlash(filepath.Join(remoteDir, "current"))
+	remoteCfg.AppDir = filepath.ToSlash(appDir)
+	remoteCfg.StateDir = filepath.ToSlash(stateDir)
+	remoteCfg.PackagePath = filepath.ToSlash(filepath.Join(stateDir, "app.pkg"))
 	if hasRemoteEnv {
-		remoteCfg.EnvFile = filepath.ToSlash(filepath.Join(remoteDir, c.App+".env"))
+		remoteCfg.EnvFile = filepath.ToSlash(filepath.Join(appDir, ".env"))
 	} else {
 		remoteCfg.EnvFile = ""
 	}

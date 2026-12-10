@@ -47,7 +47,7 @@ func TestDetectProjectVariantsAndWriteFiles(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LoadWithTarget failed: %v", err)
 		}
-		if cfg.DefaultTarget != "prod" || cfg.Build.Binary != "app" || cfg.Target.Host != "deploy@10.0.0.21" {
+		if cfg.DefaultTarget != "prod" || cfg.Build.Binary != "app" || cfg.Target.Host != "deploy@10.0.0.21" || cfg.Target.RemoteDir != "/var/www/my-shop_app" {
 			t.Fatalf("unexpected loaded config: %+v", cfg)
 		}
 

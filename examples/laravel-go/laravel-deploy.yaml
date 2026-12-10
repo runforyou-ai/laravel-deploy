@@ -4,7 +4,6 @@ runtime: go
 source: package
 shared_dirs:
   - storage
-keep_releases: 5
 max_draining: 3
 memory_check_interval: 10s
 

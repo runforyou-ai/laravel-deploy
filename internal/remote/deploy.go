@@ -2,6 +2,7 @@ package remote
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -89,7 +90,7 @@ func (d *Deployer) Init(ctx context.Context, cfg *config.Config, opts InitOption
 
 func (d *Deployer) initSingleHost(ctx context.Context, cfg *config.Config, opts InitOptions) error {
 	target := cfg.Target
-	if err := runSSHChecked(ctx, d.Runner, target, ensureRemoteUserAndDirsCmd(target, true)); err != nil {
+	if err := runSSHChecked(ctx, d.Runner, target, ensureRemoteUserAndDirsCmd(target, remoteStateDir(cfg))); err != nil {
 		return fmt.Errorf("prepare remote user and dirs: %w", err)
 	}
 
@@ -106,7 +107,7 @@ func (d *Deployer) initSingleHost(ctx context.Context, cfg *config.Config, opts 
 	return nil
 }
 
-func ensureRemoteUserAndDirsCmd(target config.TargetConfig, includeDataDir bool) string {
+func ensureRemoteUserAndDirsCmd(target config.TargetConfig, stateDir string) string {
 	remoteDir := target.RemoteDir
 	var cmds []string
 	if target.ServiceUser != "" {
@@ -116,14 +117,15 @@ func ensureRemoteUserAndDirsCmd(target config.TargetConfig, includeDataDir bool)
 	}
 
 	dirs := []string{ShellQuote(remoteDir)}
-	if includeDataDir {
-		dataDir := filepath.ToSlash(filepath.Join(remoteDir, "data"))
-		dirs = append(dirs, ShellQuote(dataDir))
+	if stateDir != "" {
+		dirs = append(dirs, ShellQuote(stateDir))
 	}
 	cmds = append(cmds, strings.TrimSpace(fmt.Sprintf("%s mkdir -p %s", sudoPrefix(target), strings.Join(dirs, " "))))
 
 	if target.ServiceUser != "" {
-		cmds = append(cmds, strings.TrimSpace(fmt.Sprintf("%s chown -R %s:%s %s", sudoPrefix(target), ShellQuote(target.ServiceUser), ShellQuote(target.ServiceUser), ShellQuote(remoteDir))))
+		for _, dir := range dirs {
+			cmds = append(cmds, strings.TrimSpace(fmt.Sprintf("%s chown -R %s:%s %s", sudoPrefix(target), ShellQuote(target.ServiceUser), ShellQuote(target.ServiceUser), dir)))
+		}
 	}
 	return strings.Join(cmds, " && ")
 }
@@ -174,10 +176,10 @@ func (d *Deployer) detectRemoteArch(ctx context.Context, target config.TargetCon
 
 func (d *Deployer) isHostInitialized(ctx context.Context, cfg *config.Config) bool {
 	target := cfg.Target
-	dataDir := filepath.ToSlash(filepath.Join(target.RemoteDir, "data"))
+	stateDir := remoteStateDir(cfg)
 	unitDest := fmt.Sprintf("/etc/systemd/system/%s.service", cfg.App)
 	checkCmd := fmt.Sprintf("test -x %s && test -f %s && test -d %s",
-		ShellQuote(target.DeployBin), ShellQuote(unitDest), ShellQuote(dataDir))
+		ShellQuote(target.DeployBin), ShellQuote(unitDest), ShellQuote(stateDir))
 	return d.Runner.RunSSH(ctx, target, checkCmd, io.Discard, io.Discard) == nil
 }
 
@@ -314,18 +316,6 @@ func (d *Deployer) reloadSingleHost(ctx context.Context, cfg *config.Config, pkg
 	return d.Runner.RunSSH(ctx, target, cmd, os.Stdout, os.Stderr)
 }
 
-// RemoteRollbackHosts 在全部或指定目标主机执行零停机回滚。
-func (d *Deployer) RemoteRollbackHosts(ctx context.Context, cfg *config.Config, hostFilter, releaseID string) error {
-	return forEachHost(cfg, hostFilter, "rollback", func(hostCfg *config.Config, h config.ResolvedHost) error {
-		slog.Info("remote: rolling back host", "name", h.Name, "host", h.Target.Host)
-		cmd := strings.TrimSpace(fmt.Sprintf("%s %s rollback -c %s", serviceExecPrefix(h.Target), ShellQuote(h.Target.DeployBin), ShellQuote(remoteConfigPath(hostCfg))))
-		if releaseID != "" {
-			cmd += " --release " + ShellQuote(releaseID)
-		}
-		return d.Runner.RunSSH(ctx, h.Target, cmd, os.Stdout, os.Stderr)
-	})
-}
-
 // RemoteRestartHosts 按声明顺序重启全部或指定目标主机上的 systemd 服务。
 func (d *Deployer) RemoteRestartHosts(ctx context.Context, cfg *config.Config, hostFilter string) error {
 	return forEachHost(cfg, hostFilter, "restart", func(_ *config.Config, h config.ResolvedHost) error {
@@ -388,16 +378,13 @@ func (d *Deployer) statusSingleHost(ctx context.Context, cfg *config.Config) (da
 }
 
 // RemoteExec 在指定主机（默认主节点）的活跃版本上下文下运行应用命令。
-func (d *Deployer) RemoteExec(ctx context.Context, cfg *config.Config, hostFilter, releaseID string, args []string) error {
+func (d *Deployer) RemoteExec(ctx context.Context, cfg *config.Config, hostFilter string, args []string) error {
 	hostCfg, chosen, err := pickTargetHost(cfg, hostFilter)
 	if err != nil {
 		return err
 	}
 	slog.Info("remote: executing app command on host", "name", chosen.Name, "host", chosen.Target.Host)
 	cmd := strings.TrimSpace(fmt.Sprintf("%s %s exec -c %s", serviceExecPrefix(hostCfg.Target), ShellQuote(hostCfg.Target.DeployBin), ShellQuote(remoteConfigPath(hostCfg))))
-	if releaseID != "" {
-		cmd += " --release " + ShellQuote(releaseID)
-	}
 	if len(args) > 0 {
 		cmd += " -- " + ShellJoin(args)
 	}
@@ -501,7 +488,7 @@ func (d *Deployer) syncRemoteConfigs(ctx context.Context, cfg *config.Config) (b
 		}
 	}
 
-	remoteYAML, err := cfg.RenderRemoteYAML(target.RemoteDir, hasEnv)
+	remoteYAML, err := cfg.RenderRemoteYAML(target.RemoteDir, remoteStateDir(cfg), hasEnv)
 	if err != nil {
 		return false, err
 	}
@@ -600,16 +587,20 @@ func (d *Deployer) waitRemoteRelease(ctx context.Context, cfg *config.Config, wa
 	return fmt.Errorf("timed out waiting for remote release %s to become active", wantReleaseID)
 }
 
+func remoteStateDir(cfg *config.Config) string {
+	return cmp.Or(cfg.Target.StateDir, "/var/lib/laravel-deploy/"+cfg.App)
+}
+
 func remoteConfigPath(cfg *config.Config) string {
-	return filepath.ToSlash(filepath.Join(cfg.Target.RemoteDir, "laravel-deploy.yaml"))
+	return filepath.ToSlash(filepath.Join(remoteStateDir(cfg), "config.yaml"))
 }
 
 func remotePackagePath(cfg *config.Config) string {
-	return filepath.ToSlash(filepath.Join(cfg.Target.RemoteDir, cfg.App+".pkg"))
+	return filepath.ToSlash(filepath.Join(remoteStateDir(cfg), "app.pkg"))
 }
 
 func remoteEnvPath(cfg *config.Config) string {
-	return filepath.ToSlash(filepath.Join(cfg.Target.RemoteDir, cfg.App+".env"))
+	return filepath.ToSlash(filepath.Join(cfg.Target.RemoteDir, ".env"))
 }
 
 func sudoPrefix(target config.TargetConfig) string {
@@ -619,7 +610,7 @@ func sudoPrefix(target config.TargetConfig) string {
 	return ""
 }
 
-// serviceExecPrefix 返回在远程以守护进程属主身份执行 reload/rollback/status/exec 的命令前缀。
+// serviceExecPrefix 返回在远程以守护进程属主身份执行 reload/status/exec 的命令前缀。
 func serviceExecPrefix(target config.TargetConfig) string {
 	if target.UseSudo && target.ServiceUser != "" {
 		return "sudo -u " + ShellQuote(target.ServiceUser)

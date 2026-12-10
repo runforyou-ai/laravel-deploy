@@ -121,12 +121,4 @@ func printStatusTable(w io.Writer, st daemon.StatusResponse) {
 		}
 		_ = tw.Flush()
 	}
-
-	if len(st.History) > 0 {
-		fmt.Fprintln(w, "\n近期版本历史:")
-		limit := min(5, len(st.History))
-		for _, rec := range st.History[:limit] {
-			fmt.Fprintf(w, "  - %s (%s)\n", rec.ReleaseID, rec.DeployedAt.Format("2006-01-02 15:04:05"))
-		}
-	}
 }

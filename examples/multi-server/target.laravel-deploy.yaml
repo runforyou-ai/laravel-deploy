@@ -1,6 +1,6 @@
 # 多服务器角色拓扑示例：严格按照 hosts 声明顺序逐台滚动发布（先 web-1 主节点跑迁移，再 web-2，最后 worker-1）。
 # 复制至项目 deploy/targets/prod/laravel-deploy.yaml。
-remote_dir: /srv/apps/my-app
+remote_dir: /var/www/my-app
 service_user: appuser
 use_sudo: true
 deploy_bin: /usr/local/bin/laravel-deploy
