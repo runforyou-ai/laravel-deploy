@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/runforyou-ai/laravel-deploy/internal/release"
 	"github.com/spf13/cobra"
@@ -23,10 +24,14 @@ func newUpgradeCmd() *cobra.Command {
 			}
 			out := cmd.OutOrStdout()
 			if !res.Updated {
-				fmt.Fprintf(out, "当前已处于版本 %s (%s)。\n", res.Version, res.Path)
+				fmt.Fprintf(out, "当前已处于版本 v%s (%s)。\n", res.Version, res.Path)
 				return nil
 			}
-			fmt.Fprintf(out, "升级完成: %s -> v%s (%s)\n", Version, res.Version, res.Path)
+			fromLabel := strings.TrimSpace(Version)
+			if fromLabel != "" && fromLabel != "dev" && !strings.HasPrefix(fromLabel, "v") {
+				fromLabel = "v" + fromLabel
+			}
+			fmt.Fprintf(out, "升级完成: %s -> v%s (%s)\n", fromLabel, res.Version, res.Path)
 			return nil
 		},
 	}

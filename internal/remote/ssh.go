@@ -58,6 +58,9 @@ func buildSSHArgs(target config.TargetConfig, isSCP bool) []string {
 			args = append(args, "-p", strconv.Itoa(target.SSHPort))
 		}
 	}
+	if isSCP {
+		args = append(args, "-q")
+	}
 	if target.SSHKey != "" {
 		args = append(args, "-i", target.SSHKey)
 	}

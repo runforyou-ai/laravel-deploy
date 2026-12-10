@@ -29,9 +29,8 @@ func (d *Deployer) PushEnv(ctx context.Context, cfg *config.Config, hostFilter, 
 
 		remoteEnv := remoteEnvPath(hostCfg)
 		return d.step(fmt.Sprintf("推送环境变量到节点 %s (%s -> %s)", h.Name, srcPath, remoteEnv), func() error {
-			prepDir := strings.TrimSpace(fmt.Sprintf("%s mkdir -p %s", sudoPrefix(hostCfg.Target), ShellQuote(hostCfg.Target.RemoteDir)))
-			if err := runSSHChecked(ctx, d.Runner, hostCfg.Target, prepDir); err != nil {
-				return err
+			if err := runSSHChecked(ctx, d.Runner, hostCfg.Target, ensureRemoteUserAndDirsCmd(hostCfg.Target, false)); err != nil {
+				return fmt.Errorf("prepare remote user and dir: %w", err)
 			}
 			return d.uploadAndPromoteFile(ctx, hostCfg.Target, srcPath, remoteEnv, 0o600, hostCfg.App+"-env-push")
 		})

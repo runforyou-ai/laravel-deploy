@@ -89,20 +89,7 @@ func (d *Deployer) Init(ctx context.Context, cfg *config.Config, opts InitOption
 
 func (d *Deployer) initSingleHost(ctx context.Context, cfg *config.Config, opts InitOptions) error {
 	target := cfg.Target
-	remoteDir := target.RemoteDir
-	dataDir := filepath.ToSlash(filepath.Join(remoteDir, "data"))
-
-	var prepCmds []string
-	if target.ServiceUser != "" {
-		createUser := strings.TrimSpace(fmt.Sprintf("%s useradd --system --user-group --no-create-home --home-dir %s --shell /usr/sbin/nologin %s",
-			sudoPrefix(target), ShellQuote(remoteDir), ShellQuote(target.ServiceUser)))
-		prepCmds = append(prepCmds, fmt.Sprintf("(id -u %s >/dev/null 2>&1 || %s)", ShellQuote(target.ServiceUser), createUser))
-	}
-	prepCmds = append(prepCmds, strings.TrimSpace(fmt.Sprintf("%s mkdir -p %s %s", sudoPrefix(target), ShellQuote(remoteDir), ShellQuote(dataDir))))
-	if target.ServiceUser != "" {
-		prepCmds = append(prepCmds, strings.TrimSpace(fmt.Sprintf("%s chown -R %s:%s %s", sudoPrefix(target), ShellQuote(target.ServiceUser), ShellQuote(target.ServiceUser), ShellQuote(remoteDir))))
-	}
-	if err := runSSHChecked(ctx, d.Runner, target, strings.Join(prepCmds, " && ")); err != nil {
+	if err := runSSHChecked(ctx, d.Runner, target, ensureRemoteUserAndDirsCmd(target, true)); err != nil {
 		return fmt.Errorf("prepare remote user and dirs: %w", err)
 	}
 
@@ -117,6 +104,28 @@ func (d *Deployer) initSingleHost(ctx context.Context, cfg *config.Config, opts 
 		return fmt.Errorf("install systemd unit: %w", err)
 	}
 	return nil
+}
+
+func ensureRemoteUserAndDirsCmd(target config.TargetConfig, includeDataDir bool) string {
+	remoteDir := target.RemoteDir
+	var cmds []string
+	if target.ServiceUser != "" {
+		createUser := strings.TrimSpace(fmt.Sprintf("%s useradd --system --user-group --no-create-home --home-dir %s --shell /usr/sbin/nologin %s",
+			sudoPrefix(target), ShellQuote(remoteDir), ShellQuote(target.ServiceUser)))
+		cmds = append(cmds, fmt.Sprintf("(id -u %s >/dev/null 2>&1 || %s)", ShellQuote(target.ServiceUser), createUser))
+	}
+
+	dirs := []string{ShellQuote(remoteDir)}
+	if includeDataDir {
+		dataDir := filepath.ToSlash(filepath.Join(remoteDir, "data"))
+		dirs = append(dirs, ShellQuote(dataDir))
+	}
+	cmds = append(cmds, strings.TrimSpace(fmt.Sprintf("%s mkdir -p %s", sudoPrefix(target), strings.Join(dirs, " "))))
+
+	if target.ServiceUser != "" {
+		cmds = append(cmds, strings.TrimSpace(fmt.Sprintf("%s chown -R %s:%s %s", sudoPrefix(target), ShellQuote(target.ServiceUser), ShellQuote(target.ServiceUser), ShellQuote(remoteDir))))
+	}
+	return strings.Join(cmds, " && ")
 }
 
 func (d *Deployer) ensureRemoteBinary(ctx context.Context, cfg *config.Config, opts InitOptions) error {

@@ -421,6 +421,14 @@ func TestEnvPushAndPull(t *testing.T) {
 	if len(runner.uploads) != 1 {
 		t.Fatalf("expected 1 upload from PushEnv, got %d", len(runner.uploads))
 	}
+	var pushCmds []string
+	for _, call := range runner.sshCalls {
+		pushCmds = append(pushCmds, call.cmd)
+	}
+	joinedPush := strings.Join(pushCmds, "\n")
+	if !strings.Contains(joinedPush, "useradd --system") || !strings.Contains(joinedPush, "chown") {
+		t.Fatalf("expected PushEnv to ensure service_user and dir ownership:\n%s", joinedPush)
+	}
 
 	outFile := filepath.Join(dir, "pulled.env")
 	dest, err := d.PullEnv(ctx, cfg, "", outFile, nil)
