@@ -584,8 +584,8 @@ func printStatusTable(w io.Writer, st daemon.StatusResponse) {
 		}
 		for _, inst := range svc.Instances {
 			rssMB := float64(inst.RSSBytes) / (1024 * 1024)
-			fmt.Fprintf(w, "  - %-14s state=%-9s pid=%-7d port=%-5d admin=%-5d inflight=%-4d rss=%.1fMiB release=%s\n",
-				inst.ID, inst.State, inst.PID, inst.Port, inst.AdminPort, inst.InFlight, rssMB, inst.ReleaseID)
+			fmt.Fprintf(w, "  - %-14s state=%-9s pid=%-7d port=%-5d inflight=%-4d rss=%.1fMiB release=%s\n",
+				inst.ID, inst.State, inst.PID, inst.Port, inst.InFlight, rssMB, inst.ReleaseID)
 		}
 	}
 

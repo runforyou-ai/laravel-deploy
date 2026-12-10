@@ -91,7 +91,6 @@ func runServe(args []string) {
 	}
 	host := os.Getenv("SERVER_HOST")
 	port := os.Getenv("SERVER_PORT")
-	adminPort := ""
 	for _, a := range args {
 		if v, ok := strings.CutPrefix(a, "--host="); ok {
 			host = v
@@ -99,21 +98,12 @@ func runServe(args []string) {
 		if v, ok := strings.CutPrefix(a, "--port="); ok {
 			port = v
 		}
-		if v, ok := strings.CutPrefix(a, "--admin-port="); ok {
-			adminPort = v
-		}
 	}
 	if host == "" {
 		host = "127.0.0.1"
 	}
 	if port == "" {
 		port = "8080"
-	}
-
-	var adminLn net.Listener
-	if adminPort != "" {
-		adminLn = mustListen(net.JoinHostPort("127.0.0.1", adminPort))
-		defer adminLn.Close()
 	}
 
 	addr := net.JoinHostPort(host, port)
@@ -138,7 +128,7 @@ func runServe(args []string) {
 		if len(codeVer) > 0 {
 			effectiveVer = strings.TrimSpace(string(codeVer))
 		}
-		fmt.Fprintf(w, "%s|%d|%s|%s|%s|%s|%s|%s|%s",
+		fmt.Fprintf(w, "%s|%d|%s|%s|%s|%s|%s|%s",
 			effectiveVer,
 			os.Getpid(),
 			os.Getenv("CUSTOM_SECRET"),
@@ -146,7 +136,6 @@ func runServe(args []string) {
 			strings.TrimSpace(string(sharedVal)),
 			strings.TrimSpace(string(dotEnvVal)),
 			os.Getenv("APP_BASE_PATH"),
-			adminPort,
 			os.Getenv("GOMAXPROCS"),
 		)
 	})
@@ -450,7 +439,7 @@ func TestDaemonEndToEndGoCustomRolloutAndZeroDowntime(t *testing.T) {
 	bodyBytes, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	parts := strings.Split(string(bodyBytes), "|")
-	if len(parts) != 9 || parts[0] != "v1" || parts[2] != "prod-secret-42" || parts[3] != "asset-v1" || parts[4] != "kept-across-releases" || parts[6] != "" || parts[8] != "2" {
+	if len(parts) != 8 || parts[0] != "v1" || parts[2] != "prod-secret-42" || parts[3] != "asset-v1" || parts[4] != "kept-across-releases" || parts[6] != "" || parts[7] != "2" {
 		t.Fatalf("unexpected v1 /version response: %q", bodyBytes)
 	}
 
@@ -802,7 +791,7 @@ func TestDaemonPHPOctaneGitSourceAndSchedule(t *testing.T) {
 		Services: map[string]config.ServiceConfig{
 			"web": {
 				Mode:            config.ModeWeb,
-				Command:         []string{"php-cli", "artisan", "octane:frankenphp", "--host={{host}}", "--port={{port}}", "--admin-port={{admin_port}}"},
+				Command:         []string{"php-cli", "artisan", "octane:frankenphp", "--host={{host}}", "--port={{port}}"},
 				Replicas:        1,
 				Listen:          "127.0.0.1:0",
 				PortEnv:         "SERVER_PORT",
@@ -853,10 +842,10 @@ func TestDaemonPHPOctaneGitSourceAndSchedule(t *testing.T) {
 	b1, _ := io.ReadAll(resp1.Body)
 	_ = resp1.Body.Close()
 	parts1 := strings.Split(string(b1), "|")
-	if len(parts1) != 9 || parts1[0] != "php-v1" || !strings.Contains(parts1[5], "APP_ENV=production") || parts1[7] == "" {
+	if len(parts1) != 8 || parts1[0] != "php-v1" || !strings.Contains(parts1[5], "APP_ENV=production") {
 		t.Fatalf("unexpected php-v1 /version: %q", b1)
 	}
-	adminPort1 := parts1[7]
+	pid1 := parts1[1]
 
 	waitForContent(t, schedLog, "SCHED runtime-1 ", 3*time.Second)
 
@@ -881,8 +870,8 @@ func TestDaemonPHPOctaneGitSourceAndSchedule(t *testing.T) {
 	b2, _ := io.ReadAll(resp2.Body)
 	_ = resp2.Body.Close()
 	parts2 := strings.Split(string(b2), "|")
-	if parts2[0] != "php-v2" || parts2[7] == "" || parts2[7] == adminPort1 {
-		t.Fatalf("expected php-v2 with distinct admin_port, got %q (admin1=%s)", b2, adminPort1)
+	if parts2[0] != "php-v2" || parts2[1] == "" || parts2[1] == pid1 {
+		t.Fatalf("expected php-v2 on new pid, got %q (pid1=%s)", b2, pid1)
 	}
 
 	st, err := client.Status(ctx)

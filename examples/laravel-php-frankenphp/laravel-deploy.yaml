@@ -28,7 +28,8 @@ rollout:
 services:
   web:
     mode: web
-    command: ["php-cli", "artisan", "octane:frankenphp", "--host={{host}}", "--port={{port}}", "--admin-port={{admin_port}}"]
+    # 在自定义 Caddyfile 全局块配置 admin off 关闭 Caddy 管理端口。
+    command: ["php-cli", "artisan", "octane:frankenphp", "--host={{host}}", "--port={{port}}", "--caddyfile=./Caddyfile"]
     listen: 127.0.0.1:8080
     replicas: 1
     health_path: /up

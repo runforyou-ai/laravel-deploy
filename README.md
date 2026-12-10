@@ -19,7 +19,7 @@ cmd/laravel-deploy/      # 薄 CLI 入口（参数解析与分发）
 - **三套生态原生适配**：
   - **Laravel Go**：自动注入 `GOMEMLIMIT`（90% `memory_limit`）、`GOMAXPROCS` 与 `SERVER_SHUTDOWN_TIMEOUT`；
   - **Laravel Rust**：自动注入 `TOKIO_WORKER_THREADS` 与端口环境变量；
-  - **Laravel PHP (FrankenPHP Octane)**：直接使用宿主机已安装的 `frankenphp`，自动分配独立 `{{port}}` 与 `{{admin_port}}`（同步 `CADDY_ADMIN`）、自动 `.env` 软链与进程组总 RSS 统计。
+  - **Laravel PHP (FrankenPHP Octane)**：直接使用宿主机已安装的 `frankenphp`，动态分配隔离 `{{port}}`、配合 `Caddyfile` 的 `admin off` 关闭管理端口、自动 `.env` 软链与进程组总 RSS 统计。
 - **自定义声明式 `rollout` 编排**：
   - 未配置 `rollout` 时按 `web` → `worker` → `singleton` → `schedule` 默认切换；
   - 需要控制迁移或服务上线顺序时，可在 `rollout:` 中自由编排 `run`（支持 `on: primary` 或 `on: all`）、`service` 与 `mode` 步骤（`rollback` 自动跳过 `run` 步骤）。

@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -258,14 +257,13 @@ func (m *WebManager) syncRouterFromActive(svcName string) {
 }
 
 func (m *WebManager) startInstance(ctx context.Context, svcName string, svc config.ServiceConfig, res process.ReleaseResult) (*process.Instance, error) {
-	needAdmin := needsAdminPort(m.cfg, svc)
 	var lastErr error
 	for attempt := 0; attempt < maxHealthPortRetry; attempt++ {
-		port, adminPort, err := allocateDistinctPorts(needAdmin)
+		port, err := process.AllocateLoopbackPort()
 		if err != nil {
 			return nil, err
 		}
-		inst, err := m.launchOnce(ctx, svcName, svc, res, port, adminPort)
+		inst, err := m.launchOnce(ctx, svcName, svc, res, port)
 		if err == nil {
 			return inst, nil
 		}
@@ -273,13 +271,13 @@ func (m *WebManager) startInstance(ctx context.Context, svcName string, svc conf
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		slog.Warn("rollout: web instance launch attempt failed", "service", svcName, "port", port, "admin_port", adminPort, "attempt", attempt+1, "error", err)
+		slog.Warn("rollout: web instance launch attempt failed", "service", svcName, "port", port, "attempt", attempt+1, "error", err)
 	}
 	return nil, lastErr
 }
 
-func (m *WebManager) launchOnce(ctx context.Context, svcName string, svc config.ServiceConfig, res process.ReleaseResult, port, adminPort int) (*process.Instance, error) {
-	inst, err := m.sup.Spawn(svcName, svc, res, port, adminPort)
+func (m *WebManager) launchOnce(ctx context.Context, svcName string, svc config.ServiceConfig, res process.ReleaseResult, port int) (*process.Instance, error) {
+	inst, err := m.sup.Spawn(svcName, svc, res, port)
 	if err != nil {
 		return nil, err
 	}
@@ -300,43 +298,6 @@ func (m *WebManager) launchOnce(ctx context.Context, svcName string, svc config.
 	}
 	inst.Drain = backend
 	return inst, nil
-}
-
-func needsAdminPort(cfg *config.Config, svc config.ServiceConfig) bool {
-	if cfg.Runtime == config.RuntimePHP {
-		return true
-	}
-	for _, arg := range svc.Command {
-		if strings.Contains(arg, "{{admin_port}}") {
-			return true
-		}
-	}
-	for _, v := range svc.Env {
-		if strings.Contains(v, "{{admin_port}}") {
-			return true
-		}
-	}
-	return false
-}
-
-func allocateDistinctPorts(needAdmin bool) (int, int, error) {
-	port, err := process.AllocateLoopbackPort()
-	if err != nil {
-		return 0, 0, err
-	}
-	if !needAdmin {
-		return port, 0, nil
-	}
-	for range 5 {
-		adminPort, err := process.AllocateLoopbackPort()
-		if err != nil {
-			return 0, 0, err
-		}
-		if adminPort != port {
-			return port, adminPort, nil
-		}
-	}
-	return 0, 0, fmt.Errorf("rollout: failed to allocate distinct admin port from %d", port)
 }
 
 func waitHTTPHealthy(ctx context.Context, port int, healthPath string, interval time.Duration, doneCh <-chan struct{}, waitErr *error) error {

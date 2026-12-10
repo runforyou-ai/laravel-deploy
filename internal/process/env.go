@@ -24,7 +24,6 @@ type TemplateVars struct {
 	SharedDir  string
 	Host       string
 	Port       int
-	AdminPort  int
 }
 
 // ExpandTemplate 替换字符串中的版本目录、共享目录、监听地址与端口占位符。
@@ -39,9 +38,6 @@ func ExpandTemplate(raw string, vars TemplateVars) string {
 	}
 	if vars.Port > 0 {
 		replacements = append(replacements, "{{port}}", strconv.Itoa(vars.Port))
-	}
-	if vars.AdminPort > 0 {
-		replacements = append(replacements, "{{admin_port}}", strconv.Itoa(vars.AdminPort))
 	}
 	return strings.NewReplacer(replacements...).Replace(raw)
 }
@@ -85,11 +81,6 @@ func BuildChildEnv(cfg *config.Config, svc *config.ServiceConfig, vars TemplateV
 			}
 			envMap[svc.HostEnv] = host
 			envMap[svc.PortEnv] = strconv.Itoa(vars.Port)
-			if vars.AdminPort > 0 {
-				if _, exists := envMap["CADDY_ADMIN"]; !exists {
-					envMap["CADDY_ADMIN"] = fmt.Sprintf("127.0.0.1:%d", vars.AdminPort)
-				}
-			}
 		}
 		switch cfg.Runtime {
 		case "", config.RuntimeGo:

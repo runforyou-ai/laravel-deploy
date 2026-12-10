@@ -90,7 +90,7 @@ git:
 services:
   web:
     mode: web
-    command: ["php-cli", "artisan", "octane:frankenphp", "--host={{host}}", "--port={{port}}", "--admin-port={{admin_port}}"]
+    command: ["php-cli", "artisan", "octane:frankenphp", "--host={{host}}", "--port={{port}}"]
     listen: 127.0.0.1:8080
   queue:
     mode: worker

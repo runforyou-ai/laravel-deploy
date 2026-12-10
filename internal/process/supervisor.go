@@ -27,7 +27,6 @@ type Instance struct {
 	ReleaseDir string
 	BinaryPath string
 	Port       int
-	AdminPort  int
 	Proc       OSProcess
 	Drain      DrainTarget
 	LogFlush   func()
@@ -50,7 +49,6 @@ type InstanceStatus struct {
 	ReleaseID string `json:"release_id"`
 	PID       int    `json:"pid"`
 	Port      int    `json:"port,omitempty"`
-	AdminPort int    `json:"admin_port,omitempty"`
 	InFlight  int64  `json:"in_flight,omitempty"`
 	RSSBytes  int64  `json:"rss_bytes,omitempty"`
 	State     string `json:"state"`
@@ -269,7 +267,7 @@ func (s *Supervisor) ReplaceActiveInstance(svcName, oldID string, next *Instance
 }
 
 // Spawn 在指定版本目录启动单个子进程实例，并挂载日志与退出等待协程。
-func (s *Supervisor) Spawn(svcName string, svc config.ServiceConfig, res ReleaseResult, port, adminPort int) (*Instance, error) {
+func (s *Supervisor) Spawn(svcName string, svc config.ServiceConfig, res ReleaseResult, port int) (*Instance, error) {
 	execPath, err := ResolveExecutable(s.cfg, &svc, res)
 	if err != nil {
 		return nil, err
@@ -280,7 +278,6 @@ func (s *Supervisor) Spawn(svcName string, svc config.ServiceConfig, res Release
 		SharedDir:  s.cfg.SharedDir(),
 		Host:       "127.0.0.1",
 		Port:       port,
-		AdminPort:  adminPort,
 	}
 
 	env, err := BuildChildEnv(s.cfg, &svc, vars)
@@ -319,7 +316,6 @@ func (s *Supervisor) Spawn(svcName string, svc config.ServiceConfig, res Release
 		ReleaseDir: res.ReleaseDir,
 		BinaryPath: execPath,
 		Port:       port,
-		AdminPort:  adminPort,
 		Proc:       proc,
 		LogFlush:   flushFn,
 		StartedAt:  time.Now(),
@@ -334,13 +330,13 @@ func (s *Supervisor) Spawn(svcName string, svc config.ServiceConfig, res Release
 		close(inst.DoneCh)
 	}()
 
-	slog.Info("process: started instance", "service", svcName, "id", id, "pid", proc.PID(), "port", port, "admin_port", adminPort, "release", res.Meta.ReleaseID)
+	slog.Info("process: started instance", "service", svcName, "id", id, "pid", proc.PID(), "port", port, "release", res.Meta.ReleaseID)
 	return inst, nil
 }
 
 // StartSimple 启动非 Web 服务实例并在 min_ready 观察期内验证未提前退出。
 func (s *Supervisor) StartSimple(ctx context.Context, svcName string, svc config.ServiceConfig, res ReleaseResult) (*Instance, error) {
-	inst, err := s.Spawn(svcName, svc, res, 0, 0)
+	inst, err := s.Spawn(svcName, svc, res, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -765,7 +761,6 @@ func buildInstanceStatus(inst *Instance, state string) InstanceStatus {
 		ReleaseID: inst.ReleaseID,
 		PID:       inst.Proc.PID(),
 		Port:      inst.Port,
-		AdminPort: inst.AdminPort,
 		InFlight:  inFlight,
 		RSSBytes:  rss,
 		State:     state,
