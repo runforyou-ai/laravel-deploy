@@ -142,18 +142,16 @@ func (d *Deployer) checkHost(ctx context.Context, cfg *config.Config, h config.R
 		})
 	}
 
-	if target.UseSudo {
-		if _, err := d.runSSHCapture(ctx, target, "sudo -n true"); err != nil {
-			checks = append(checks, DoctorCheck{
-				Scope:  scope,
-				Name:   "免密 sudo 权限",
-				Status: DoctorFail,
-				Detail: err.Error(),
-				Fix:    "请在目标 Ubuntu 主机配置当前 SSH 用户的 NOPASSWD sudo 权限，或关闭 use_sudo",
-			})
-		} else {
-			checks = append(checks, DoctorCheck{Scope: scope, Name: "免密 sudo 权限", Status: DoctorPass, Detail: "可用"})
-		}
+	if _, err := d.runSSHCapture(ctx, target, "sudo -n true"); err != nil {
+		checks = append(checks, DoctorCheck{
+			Scope:  scope,
+			Name:   "免密 sudo 权限",
+			Status: DoctorFail,
+			Detail: err.Error(),
+			Fix:    "请在目标 Ubuntu 主机配置当前 SSH 用户的免密 sudo 权限",
+		})
+	} else {
+		checks = append(checks, DoctorCheck{Scope: scope, Name: "免密 sudo 权限", Status: DoctorPass, Detail: "可用"})
 	}
 
 	if _, err := d.runSSHCapture(ctx, target, "test -d /run/systemd/system && test -f /sys/fs/cgroup/cgroup.controllers"); err != nil {

@@ -1,8 +1,2 @@
-# 复制至项目 deploy/targets/prod/laravel-deploy.yaml。
+# 复制至项目 deploy/targets/prod/laravel-deploy.yaml；同目录 .env、应用根目录 /var/www/<app> 与系统用户 <app> 均按约定自动推导。
 host: deploy@203.0.113.10
-ssh_port: 22
-remote_dir: /var/www/shop
-service_user: www
-use_sudo: true
-deploy_bin: /usr/local/bin/laravel-deploy
-env_file: .env

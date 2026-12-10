@@ -62,15 +62,10 @@ services:
     command: ["schedule:run"]
 ```
 
-对应的 `deploy/targets/prod/laravel-deploy.yaml` 目标文件：
+对应的 `deploy/targets/prod/laravel-deploy.yaml` 目标文件只需填写 SSH 登录地址（默认要求远端 SSH 账号具备免密 `sudo` 权限；应用根目录 `/var/www/<app>`、运行态目录 `/var/lib/laravel-deploy/<app>`、低权限系统用户 `<app>`、远端二进制路径 `/usr/local/bin/laravel-deploy` 以及同目录 `.env` 均自动推导，也支持按需显式覆盖）：
 
 ```yaml
 host: deploy@10.0.0.11
-remote_dir: /var/www/my-app
-service_user: appuser
-use_sudo: true
-deploy_bin: /usr/local/bin/laravel-deploy
-env_file: .env
 ```
 
 推送生产环境 `.env` 并体检本机工具链与目标 Ubuntu 服务器前提：
@@ -222,12 +217,6 @@ services:
 在 `deploy/targets/<target>/laravel-deploy.yaml` 中使用 `hosts` 列表可以声明多台服务器及其承担的服务角色：
 
 ```yaml
-remote_dir: /var/www/my-app
-service_user: appuser
-use_sudo: true
-deploy_bin: /usr/local/bin/laravel-deploy
-env_file: .env
-
 hosts:
   - name: web-1
     host: deploy@10.0.0.11
@@ -261,10 +250,6 @@ hosts:
 # deploy/targets/site-a/laravel-deploy.yaml
 app: my-app-site-a
 host: deploy@10.0.0.11
-remote_dir: /var/www/my-app-site-a
-service_user: my-app-site-a
-use_sudo: true
-env_file: .env
 overrides:
   web:
     listen: 127.0.0.1:8081
@@ -274,16 +259,12 @@ overrides:
 # deploy/targets/site-b/laravel-deploy.yaml
 app: my-app-site-b
 host: deploy@10.0.0.11
-remote_dir: /var/www/my-app-site-b
-service_user: my-app-site-b
-use_sudo: true
-env_file: .env
 overrides:
   web:
     listen: 127.0.0.1:8082
 ```
 
-当多套实例部署在同一台 Ubuntu 主机时，通过目标文件内的 `app` 覆盖各自的 `systemd` unit 名称及 `/var/lib/laravel-deploy/<app>` 状态目录，并配置独立的 `remote_dir`、`service_user` 与 `overrides.web.listen`，即可由上游反向代理按域名分流到各自监听端口；在 `source: git` 模式下也可设置 `git_branch` 为不同实例指定默认跟踪分支。
+当多套实例部署在同一台 Ubuntu 主机时，在各自目标文件覆盖 `app` 后，相应的 `systemd` unit、`/var/www/<app>`、`/var/lib/laravel-deploy/<app>`、低权限运行用户 `<app>` 以及同目录 `.env` 均自动隔离生成；再通过 `overrides.web.listen` 分配独立本地端口，即可由上游反向代理按域名分流。在 `source: git` 模式下也可设置 `git_branch` 为不同实例指定默认跟踪分支。
 
 发布与日常运维按目标名隔离操作，同时支持逗号列表或 `--all` 顺次发布多套实例（`source: package` 模式下本机仅构建打包一次并复用到全部目标）：
 
@@ -324,7 +305,7 @@ laravel-deploy restart [-t prod] [--host web-1]
 本机自升级、打包、单机托管与辅助工具：
 
 ```shell
-laravel-deploy upgrade [--version v0.4.0] [--force]
+laravel-deploy upgrade [--version v0.5.0] [--force]
 laravel-deploy pack [-c laravel-deploy.yaml] [-o app.pkg]
 laravel-deploy serve [-c laravel-deploy.yaml]
 laravel-deploy render [-t prod]

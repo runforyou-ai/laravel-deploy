@@ -37,7 +37,7 @@ func (d *Deployer) PushEnv(ctx context.Context, cfg *config.Config, hostFilter, 
 	})
 }
 
-// PullEnv 从主节点或指定节点拉取远端 <remote_dir>/<app>.env；outPath 为 "-" 时直接输出到 stdout。
+// PullEnv 从主节点或指定节点拉取远端 <remote_dir>/.env；outPath 为 "-" 时直接输出到 stdout。
 func (d *Deployer) PullEnv(ctx context.Context, cfg *config.Config, hostFilter, outPath string, stdout *bytes.Buffer) (string, error) {
 	hostCfg, chosen, err := pickTargetHost(cfg, hostFilter)
 	if err != nil {
@@ -45,7 +45,7 @@ func (d *Deployer) PullEnv(ctx context.Context, cfg *config.Config, hostFilter, 
 	}
 
 	remoteEnv := remoteEnvPath(hostCfg)
-	cmd := strings.TrimSpace(fmt.Sprintf("%s cat %s", sudoPrefix(hostCfg.Target), ShellQuote(remoteEnv)))
+	cmd := fmt.Sprintf("sudo cat %s", ShellQuote(remoteEnv))
 	var remoteData, stderr bytes.Buffer
 	if err := d.Runner.RunSSH(ctx, hostCfg.Target, cmd, &remoteData, &stderr); err != nil {
 		msg := strings.TrimSpace(stderr.String())
@@ -98,6 +98,9 @@ func resolveLocalEnvDest(cfg *config.Config, explicit string) string {
 	}
 	if cfg.Target.EnvFile != "" {
 		return cfg.Target.EnvFile
+	}
+	if cfg.Target.Dir != "" {
+		return filepath.Join(cfg.Target.Dir, ".env")
 	}
 	return filepath.Join(cfg.ConfigDir, ".env.remote")
 }

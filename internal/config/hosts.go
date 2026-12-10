@@ -37,6 +37,9 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 		if strings.TrimSpace(targetCopy.StateDir) == "" {
 			targetCopy.StateDir = "/var/lib/laravel-deploy/" + c.App
 		}
+		if strings.TrimSpace(targetCopy.ServiceUser) == "" {
+			targetCopy.ServiceUser = c.App
+		}
 		return []ResolvedHost{{
 			Name:     "default",
 			Target:   targetCopy,
@@ -80,11 +83,6 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 		remoteDir := cmp.Or(h.RemoteDir, c.Target.RemoteDir, "/var/www/"+c.App)
 		stateDir := cmp.Or(h.StateDir, c.Target.StateDir, "/var/lib/laravel-deploy/"+c.App)
 
-		useSudo := c.Target.UseSudo
-		if h.UseSudo != nil {
-			useSudo = *h.UseSudo
-		}
-
 		svcs := h.Services
 		if h.Services == nil {
 			svcs = append([]string(nil), allServices...)
@@ -115,8 +113,7 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 			SSHKey:      cmp.Or(h.SSHKey, c.Target.SSHKey),
 			RemoteDir:   remoteDir,
 			StateDir:    stateDir,
-			ServiceUser: cmp.Or(h.ServiceUser, c.Target.ServiceUser),
-			UseSudo:     useSudo,
+			ServiceUser: cmp.Or(h.ServiceUser, c.Target.ServiceUser, c.App),
 			DeployBin:   cmp.Or(h.DeployBin, c.Target.DeployBin, "/usr/local/bin/laravel-deploy"),
 			EnvFile:     cmp.Or(h.EnvFile, c.Target.EnvFile),
 		}

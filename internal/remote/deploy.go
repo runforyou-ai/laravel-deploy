@@ -111,8 +111,8 @@ func ensureRemoteUserAndDirsCmd(target config.TargetConfig, stateDir string) str
 	remoteDir := target.RemoteDir
 	var cmds []string
 	if target.ServiceUser != "" {
-		createUser := strings.TrimSpace(fmt.Sprintf("%s useradd --system --user-group --no-create-home --home-dir %s --shell /usr/sbin/nologin %s",
-			sudoPrefix(target), ShellQuote(remoteDir), ShellQuote(target.ServiceUser)))
+		createUser := fmt.Sprintf("sudo useradd --system --user-group --no-create-home --home-dir %s --shell /usr/sbin/nologin %s",
+			ShellQuote(remoteDir), ShellQuote(target.ServiceUser))
 		cmds = append(cmds, fmt.Sprintf("(id -u %s >/dev/null 2>&1 || %s)", ShellQuote(target.ServiceUser), createUser))
 	}
 
@@ -120,11 +120,11 @@ func ensureRemoteUserAndDirsCmd(target config.TargetConfig, stateDir string) str
 	if stateDir != "" {
 		dirs = append(dirs, ShellQuote(stateDir))
 	}
-	cmds = append(cmds, strings.TrimSpace(fmt.Sprintf("%s mkdir -p %s", sudoPrefix(target), strings.Join(dirs, " "))))
+	cmds = append(cmds, fmt.Sprintf("sudo mkdir -p %s", strings.Join(dirs, " ")))
 
 	if target.ServiceUser != "" {
 		for _, dir := range dirs {
-			cmds = append(cmds, strings.TrimSpace(fmt.Sprintf("%s chown -R %s:%s %s", sudoPrefix(target), ShellQuote(target.ServiceUser), ShellQuote(target.ServiceUser), dir)))
+			cmds = append(cmds, fmt.Sprintf("sudo chown -R %s:%s %s", ShellQuote(target.ServiceUser), ShellQuote(target.ServiceUser), dir))
 		}
 	}
 	return strings.Join(cmds, " && ")
@@ -444,8 +444,8 @@ func (d *Deployer) installRemoteBinary(ctx context.Context, target config.Target
 	if err := d.Runner.Upload(ctx, target, localPath, tmpRemote); err != nil {
 		return err
 	}
-	installCmd := fmt.Sprintf("%s install -m 0755 %s %s && rm -f %s",
-		sudoPrefix(target), ShellQuote(tmpRemote), ShellQuote(remoteDest), ShellQuote(tmpRemote))
+	installCmd := fmt.Sprintf("sudo install -m 0755 %s %s && rm -f %s",
+		ShellQuote(tmpRemote), ShellQuote(remoteDest), ShellQuote(tmpRemote))
 	return runSSHChecked(ctx, d.Runner, target, installCmd)
 }
 
@@ -498,37 +498,22 @@ func (d *Deployer) syncRemoteConfigs(ctx context.Context, cfg *config.Config) (b
 	return hasEnv, nil
 }
 
-// uploadAndPromoteFile 上传本地文件并用目标目录内原子 mv 落盘，启用 sudo 时先经 /tmp 中转并设置 service_user 属主。
+// uploadAndPromoteFile 先将本地文件上传至 /tmp 中转，再提权设置属主与权限并原子替换目标文件。
 func (d *Deployer) uploadAndPromoteFile(ctx context.Context, target config.TargetConfig, localPath, remoteDest string, mode os.FileMode, stageTag string) error {
 	stageNew := remoteDest + ".new"
-	if target.UseSudo {
-		tmpUpload := fmt.Sprintf("/tmp/laravel-deploy-stage-%s.tmp", stageTag)
-		if err := d.Runner.Upload(ctx, target, localPath, tmpUpload); err != nil {
-			return err
-		}
-		cmds := []string{
-			fmt.Sprintf("sudo mv -f %s %s", ShellQuote(tmpUpload), ShellQuote(stageNew)),
-		}
-		if target.ServiceUser != "" {
-			cmds = append(cmds, fmt.Sprintf("sudo chown %s:%s %s", ShellQuote(target.ServiceUser), ShellQuote(target.ServiceUser), ShellQuote(stageNew)))
-		}
-		cmds = append(cmds,
-			fmt.Sprintf("sudo chmod %04o %s", mode, ShellQuote(stageNew)),
-			fmt.Sprintf("sudo mv -f %s %s", ShellQuote(stageNew), ShellQuote(remoteDest)),
-		)
-		return runSSHChecked(ctx, d.Runner, target, strings.Join(cmds, " && "))
-	}
-
-	if err := d.Runner.Upload(ctx, target, localPath, stageNew); err != nil {
+	tmpUpload := fmt.Sprintf("/tmp/laravel-deploy-stage-%s.tmp", stageTag)
+	if err := d.Runner.Upload(ctx, target, localPath, tmpUpload); err != nil {
 		return err
 	}
-	var cmds []string
+	cmds := []string{
+		fmt.Sprintf("sudo mv -f %s %s", ShellQuote(tmpUpload), ShellQuote(stageNew)),
+	}
 	if target.ServiceUser != "" {
-		cmds = append(cmds, fmt.Sprintf("chown %s:%s %s", ShellQuote(target.ServiceUser), ShellQuote(target.ServiceUser), ShellQuote(stageNew)))
+		cmds = append(cmds, fmt.Sprintf("sudo chown %s:%s %s", ShellQuote(target.ServiceUser), ShellQuote(target.ServiceUser), ShellQuote(stageNew)))
 	}
 	cmds = append(cmds,
-		fmt.Sprintf("chmod %04o %s", mode, ShellQuote(stageNew)),
-		fmt.Sprintf("mv -f %s %s", ShellQuote(stageNew), ShellQuote(remoteDest)),
+		fmt.Sprintf("sudo chmod %04o %s", mode, ShellQuote(stageNew)),
+		fmt.Sprintf("sudo mv -f %s %s", ShellQuote(stageNew), ShellQuote(remoteDest)),
 	)
 	return runSSHChecked(ctx, d.Runner, target, strings.Join(cmds, " && "))
 }
@@ -603,17 +588,10 @@ func remoteEnvPath(cfg *config.Config) string {
 	return filepath.ToSlash(filepath.Join(cfg.Target.RemoteDir, ".env"))
 }
 
-func sudoPrefix(target config.TargetConfig) string {
-	if target.UseSudo {
-		return "sudo"
-	}
-	return ""
-}
-
 // serviceExecPrefix 返回在远程以守护进程属主身份执行 reload/status/exec 的命令前缀。
 func serviceExecPrefix(target config.TargetConfig) string {
-	if target.UseSudo && target.ServiceUser != "" {
+	if target.ServiceUser != "" {
 		return "sudo -u " + ShellQuote(target.ServiceUser)
 	}
-	return sudoPrefix(target)
+	return "sudo"
 }

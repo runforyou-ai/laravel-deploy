@@ -47,8 +47,15 @@ func TestDetectProjectVariantsAndWriteFiles(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LoadWithTarget failed: %v", err)
 		}
-		if cfg.DefaultTarget != "prod" || cfg.Build.Binary != "app" || cfg.Target.Host != "deploy@10.0.0.21" || cfg.Target.RemoteDir != "/var/www/my-shop_app" {
+		if cfg.DefaultTarget != "prod" || cfg.Build.Binary != "app" || cfg.Target.Host != "deploy@10.0.0.21" || cfg.Target.RemoteDir != "/var/www/my-shop_app" || cfg.Target.StateDir != "/var/lib/laravel-deploy/my-shop_app" || cfg.Target.ServiceUser != "my-shop_app" {
 			t.Fatalf("unexpected loaded config: %+v", cfg)
+		}
+		targetRaw, err := os.ReadFile(res.TargetConfigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(string(targetRaw)) != "host: deploy@10.0.0.21" {
+			t.Fatalf("expected minimal default target YAML, got:\n%s", string(targetRaw))
 		}
 
 		// 未传入 --force 时拒绝覆盖已有配置文件。

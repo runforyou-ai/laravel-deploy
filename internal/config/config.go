@@ -271,7 +271,6 @@ type HostConfig struct {
 	RemoteDir   string                     `yaml:"remote_dir,omitempty"`
 	StateDir    string                     `yaml:"state_dir,omitempty"`
 	ServiceUser string                     `yaml:"service_user,omitempty"`
-	UseSudo     *bool                      `yaml:"use_sudo,omitempty"`
 	DeployBin   string                     `yaml:"deploy_bin,omitempty"`
 	EnvFile     string                     `yaml:"env_file,omitempty"`
 	Services    []string                   `yaml:"services,omitempty"`
@@ -291,7 +290,6 @@ type TargetConfig struct {
 	RemoteDir   string                     `yaml:"remote_dir,omitempty"`
 	StateDir    string                     `yaml:"state_dir,omitempty"`
 	ServiceUser string                     `yaml:"service_user,omitempty"`
-	UseSudo     bool                       `yaml:"use_sudo,omitempty"`
 	DeployBin   string                     `yaml:"deploy_bin,omitempty"`
 	EnvFile     string                     `yaml:"env_file,omitempty"`
 	Overrides   map[string]ServiceOverride `yaml:"overrides,omitempty"`
@@ -454,6 +452,9 @@ func LoadWithTarget(rootPath, targetName string) (*Config, error) {
 	if strings.TrimSpace(target.StateDir) == "" {
 		target.StateDir = "/var/lib/laravel-deploy/" + cfg.App
 	}
+	if strings.TrimSpace(target.ServiceUser) == "" {
+		target.ServiceUser = cfg.App
+	}
 	if target.DeployBin == "" {
 		target.DeployBin = "/usr/local/bin/laravel-deploy"
 	}
@@ -462,6 +463,11 @@ func LoadWithTarget(rootPath, targetName string) (*Config, error) {
 	}
 	if target.EnvFile != "" && !filepath.IsAbs(target.EnvFile) {
 		target.EnvFile = filepath.Join(target.Dir, target.EnvFile)
+	} else if target.EnvFile == "" {
+		autoEnv := filepath.Join(target.Dir, ".env")
+		if info, err := os.Stat(autoEnv); err == nil && info.Mode().IsRegular() {
+			target.EnvFile = autoEnv
+		}
 	}
 	for i := range target.Hosts {
 		h := &target.Hosts[i]

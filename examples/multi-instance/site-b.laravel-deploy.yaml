@@ -1,11 +1,6 @@
-# 同机双实例示例（站点 B）：复制至 deploy/targets/site-b/laravel-deploy.yaml
+# 同机双实例示例（站点 B）：复制至 deploy/targets/site-b/laravel-deploy.yaml，自动派生 /var/www/my-app-site-b、用户 my-app-site-b 与同目录 .env。
 app: my-app-site-b
 host: deploy@10.0.0.11
-remote_dir: /var/www/my-app-site-b
-service_user: my-app-site-b
-use_sudo: true
-deploy_bin: /usr/local/bin/laravel-deploy
-env_file: .env
 overrides:
   web:
     listen: 127.0.0.1:8082

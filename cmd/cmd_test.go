@@ -201,7 +201,7 @@ hosts:
 		if err := os.MkdirAll(tDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		tYAML := "app: " + tc.app + "\nhost: deploy@10.0.0.11\nremote_dir: /var/www/" + tc.app + "\noverrides:\n  web:\n    listen: " + tc.listen + "\n"
+		tYAML := "app: " + tc.app + "\nhost: deploy@10.0.0.11\noverrides:\n  web:\n    listen: " + tc.listen + "\n"
 		if err := os.WriteFile(filepath.Join(tDir, "laravel-deploy.yaml"), []byte(tYAML), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -212,7 +212,7 @@ hosts:
 			t.Fatalf("render %s failed: code=%d err=%s", tc.target, code, errBuf.String())
 		}
 		unitOut := out.String()
-		for _, want := range []string{"Description=" + tc.app, "ExecStart=/usr/local/bin/laravel-deploy serve -c /var/lib/laravel-deploy/" + tc.app + "/config.yaml"} {
+		for _, want := range []string{"Description=" + tc.app, "User=" + tc.app, "Group=" + tc.app, "ExecStart=/usr/local/bin/laravel-deploy serve -c /var/lib/laravel-deploy/" + tc.app + "/config.yaml"} {
 			if !strings.Contains(unitOut, want) {
 				t.Fatalf("render %s missing %q:\n%s", tc.target, want, unitOut)
 			}

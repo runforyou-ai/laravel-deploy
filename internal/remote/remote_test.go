@@ -125,7 +125,6 @@ func newTestDeployConfig(t *testing.T) (*config.Config, string) {
 			RemoteDir:   "/var/www/demo-app",
 			StateDir:    "/var/lib/laravel-deploy/demo-app",
 			ServiceUser: "appuser",
-			UseSudo:     true,
 			DeployBin:   "/usr/local/bin/laravel-deploy",
 			EnvFile:     envFile,
 		},
@@ -445,6 +444,18 @@ func TestEnvPushAndPull(t *testing.T) {
 	if _, err := d.PullEnv(ctx, cfg, "", "-", &buf); err != nil || buf.String() != "APP_KEY=secret\n" {
 		t.Fatalf("PullEnv stdout = %q, err = %v", buf.String(), err)
 	}
+
+	targetDir := t.TempDir()
+	cfg.Target.EnvFile = ""
+	cfg.Target.Dir = targetDir
+	dest, err = d.PullEnv(ctx, cfg, "", "", nil)
+	wantAutoDest := filepath.Join(targetDir, ".env")
+	if err != nil || dest != wantAutoDest {
+		t.Fatalf("PullEnv default target .env failed: dest=%q want=%q err=%v", dest, wantAutoDest, err)
+	}
+	if autoData, err := os.ReadFile(wantAutoDest); err != nil || string(autoData) != "APP_KEY=secret\n" {
+		t.Fatalf("unexpected auto target env content: %q, err=%v", string(autoData), err)
+	}
 }
 
 func TestDoctorArchMismatchAndHealthyHost(t *testing.T) {
@@ -489,5 +500,30 @@ func TestDoctorArchMismatchAndHealthyHost(t *testing.T) {
 		if strings.HasPrefix(chk.Scope, "default") && chk.Status == DoctorFail {
 			t.Fatalf("unexpected remote fail check when arch matches: %+v", chk)
 		}
+	}
+
+	sudoFailRunner := &fakeRunner{
+		sshHandler: func(_ config.TargetConfig, cmd string, stdout, _ io.Writer) error {
+			switch {
+			case cmd == "uname -s && uname -m":
+				_, _ = stdout.Write([]byte("Linux\narm64\n"))
+			case cmd == "sudo -n true":
+				return errors.New("sudo: a password is required")
+			}
+			return nil
+		},
+	}
+	checks, err = NewDeployer(sudoFailRunner).Doctor(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatalf("Doctor sudo fail check failed: %v", err)
+	}
+	foundSudoFail := false
+	for _, chk := range checks {
+		if chk.Name == "免密 sudo 权限" && chk.Status == DoctorFail {
+			foundSudoFail = true
+		}
+	}
+	if !foundSudoFail {
+		t.Fatalf("expected Doctor to report passwordless sudo fail, got %+v", checks)
 	}
 }

@@ -46,7 +46,6 @@ type Options struct {
 	Arch        string
 	RemoteDir   string
 	ServiceUser string
-	UseSudo     bool
 	Force       bool
 }
 
@@ -114,8 +113,7 @@ func DefaultOptions(d DetectedProject) Options {
 		SSHHost:     "ubuntu@127.0.0.1",
 		Arch:        "amd64",
 		RemoteDir:   "/var/www/" + appName,
-		ServiceUser: "appuser",
-		UseSudo:     true,
+		ServiceUser: appName,
 	}
 }
 
@@ -172,6 +170,9 @@ func PromptInteractive(d DetectedProject, opts Options) (Options, error) {
 
 	if opts.RemoteDir == "" || opts.RemoteDir == "/var/www/"+initialApp {
 		opts.RemoteDir = "/var/www/" + opts.App
+	}
+	if opts.ServiceUser == "" || opts.ServiceUser == initialApp {
+		opts.ServiceUser = opts.App
 	}
 	if opts.Runtime == config.RuntimeRust && (opts.BinaryName == "" || opts.BinaryName == "app") && d.PackageName != "" {
 		opts.BinaryName = d.PackageName
@@ -235,11 +236,6 @@ func PromptInteractive(d DetectedProject, opts Options) (Options, error) {
 				Title("守护进程系统运行用户").
 				Description("首次初始化会在 Ubuntu 自动创建该系统用户").
 				Value(&opts.ServiceUser),
-			huh.NewConfirm().
-				Title("通过 sudo 执行 systemd 与目录提权？").
-				Affirmative("开启").
-				Negative("关闭").
-				Value(&opts.UseSudo),
 		),
 	).WithTheme(theme)
 
@@ -439,13 +435,12 @@ tasks:
 func RenderTargetYAML(opts Options) []byte {
 	var b strings.Builder
 	fmt.Fprintf(&b, "host: %s\n", opts.SSHHost)
-	fmt.Fprintf(&b, "remote_dir: %s\n", opts.RemoteDir)
-	if opts.ServiceUser != "" {
+	if opts.RemoteDir != "" && opts.RemoteDir != "/var/www/"+opts.App {
+		fmt.Fprintf(&b, "remote_dir: %s\n", opts.RemoteDir)
+	}
+	if opts.ServiceUser != "" && opts.ServiceUser != opts.App {
 		fmt.Fprintf(&b, "service_user: %s\n", opts.ServiceUser)
 	}
-	fmt.Fprintf(&b, "use_sudo: %t\n", opts.UseSudo)
-	b.WriteString("deploy_bin: /usr/local/bin/laravel-deploy\n")
-	b.WriteString("env_file: .env\n")
 	return []byte(b.String())
 }
 

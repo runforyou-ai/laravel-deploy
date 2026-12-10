@@ -96,25 +96,25 @@ func (d *Deployer) installRemoteUnit(ctx context.Context, cfg *config.Config) er
 		return err
 	}
 	unitDest := fmt.Sprintf("/etc/systemd/system/%s.service", cfg.App)
-	cmd := fmt.Sprintf("%s mv -f %s %s && %s chmod 0644 %s && %s systemctl daemon-reload && %s systemctl enable %s",
-		sudoPrefix(target), ShellQuote(tmpUnit), ShellQuote(unitDest),
-		sudoPrefix(target), ShellQuote(unitDest),
-		sudoPrefix(target), sudoPrefix(target), ShellQuote(cfg.App+".service"))
+	cmd := fmt.Sprintf("sudo mv -f %s %s && sudo chmod 0644 %s && sudo systemctl daemon-reload && sudo systemctl enable %s",
+		ShellQuote(tmpUnit), ShellQuote(unitDest),
+		ShellQuote(unitDest),
+		ShellQuote(cfg.App+".service"))
 	return runSSHChecked(ctx, d.Runner, target, cmd)
 }
 
 func (d *Deployer) isRemoteServiceActive(ctx context.Context, target config.TargetConfig, app string) bool {
-	cmd := fmt.Sprintf("%s systemctl is-active --quiet %s", sudoPrefix(target), ShellQuote(app+".service"))
+	cmd := fmt.Sprintf("sudo systemctl is-active --quiet %s", ShellQuote(app+".service"))
 	return d.Runner.RunSSH(ctx, target, cmd, io.Discard, io.Discard) == nil
 }
 
 func (d *Deployer) startRemoteService(ctx context.Context, target config.TargetConfig, app string) error {
-	cmd := fmt.Sprintf("%s systemctl start %s", sudoPrefix(target), ShellQuote(app+".service"))
+	cmd := fmt.Sprintf("sudo systemctl start %s", ShellQuote(app+".service"))
 	return runSSHChecked(ctx, d.Runner, target, cmd)
 }
 
 func (d *Deployer) restartRemoteService(ctx context.Context, target config.TargetConfig, app string) error {
-	cmd := fmt.Sprintf("%s systemctl restart %s", sudoPrefix(target), ShellQuote(app+".service"))
+	cmd := fmt.Sprintf("sudo systemctl restart %s", ShellQuote(app+".service"))
 	return runSSHChecked(ctx, d.Runner, target, cmd)
 }
 
@@ -122,7 +122,7 @@ func (d *Deployer) remoteServiceLogs(ctx context.Context, target config.TargetCo
 	if lines <= 0 {
 		lines = 100
 	}
-	cmd := fmt.Sprintf("%s journalctl -u %s -n %d --no-pager", sudoPrefix(target), ShellQuote(app+".service"), lines)
+	cmd := fmt.Sprintf("sudo journalctl -u %s -n %d --no-pager", ShellQuote(app+".service"), lines)
 	if follow {
 		cmd += " -f"
 	}

@@ -180,7 +180,6 @@ services:
 	}
 	targetYAML := `remote_dir: /var/www/demo-app
 service_user: appuser
-use_sudo: true
 hosts:
   - name: web-2
     host: deploy@10.0.0.12
@@ -343,8 +342,23 @@ func TestTargetDiscoveryAndInference(t *testing.T) {
 	if got, err := ResolveTargetName(cfg, ""); err != nil || got != "prod" {
 		t.Fatalf("expected single target prod, got (%q, %v)", got, err)
 	}
-	if loadedProd, err := LoadWithTarget(cfgPath, "prod"); err != nil || loadedProd.Target.RemoteDir != "/var/www/demo" || loadedProd.Target.StateDir != "/var/lib/laravel-deploy/demo" {
-		t.Fatalf("expected default /var/www/demo & /var/lib/laravel-deploy/demo, got (%+v, %v)", loadedProd, err)
+	if loadedProd, err := LoadWithTarget(cfgPath, "prod"); err != nil || loadedProd.Target.RemoteDir != "/var/www/demo" || loadedProd.Target.StateDir != "/var/lib/laravel-deploy/demo" || loadedProd.Target.ServiceUser != "demo" || loadedProd.Target.EnvFile != "" {
+		t.Fatalf("expected default /var/www/demo, /var/lib/laravel-deploy/demo & service_user demo without env, got (%+v, %v)", loadedProd, err)
+	}
+	if err := os.WriteFile(filepath.Join(prodDir, ".env"), []byte("APP_ENV=production\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if loadedProd, err := LoadWithTarget(cfgPath, "prod"); err != nil || loadedProd.Target.EnvFile != filepath.Join(prodDir, ".env") {
+		t.Fatalf("expected auto-discovered .env in prod dir, got (%+v, %v)", loadedProd, err)
+	}
+	if err := os.WriteFile(filepath.Join(prodDir, "laravel-deploy.yaml"), []byte("host: deploy@1.2.3.4\nuse_sudo: true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadWithTarget(cfgPath, "prod"); err == nil {
+		t.Fatal("expected unknown field error for use_sudo")
+	}
+	if err := os.WriteFile(filepath.Join(prodDir, "laravel-deploy.yaml"), []byte("host: deploy@1.2.3.4\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 	if got, isRemote, err := InferOptionalTarget(cfg, ""); err != nil || !isRemote || got != "prod" {
 		t.Fatalf("expected auto remote target prod, got (%q, %v, %v)", got, isRemote, err)
@@ -418,7 +432,6 @@ services:
 
 	if err := os.WriteFile(filepath.Join(siteADir, "laravel-deploy.yaml"), []byte(`app: shop-site-a
 host: deploy@10.0.0.11
-remote_dir: /var/www/shop-site-a
 overrides:
   web:
     listen: 127.0.0.1:8081
@@ -427,7 +440,6 @@ overrides:
 	}
 	if err := os.WriteFile(filepath.Join(siteBDir, "laravel-deploy.yaml"), []byte(`app: shop-site-b
 host: deploy@10.0.0.11
-remote_dir: /var/www/shop-site-b
 overrides:
   web:
     listen: 127.0.0.1:8082
@@ -444,10 +456,12 @@ overrides:
 		t.Fatalf("LoadWithTarget site-b failed: %v", err)
 	}
 
-	if cfgA.App != "shop-site-a" || filepath.Base(cfgA.PackagePath) != "shop-site-a.pkg" || cfgA.Services["web"].Listen != "127.0.0.1:8081" {
+	if cfgA.App != "shop-site-a" || filepath.Base(cfgA.PackagePath) != "shop-site-a.pkg" || cfgA.Services["web"].Listen != "127.0.0.1:8081" ||
+		cfgA.Target.RemoteDir != "/var/www/shop-site-a" || cfgA.Target.StateDir != "/var/lib/laravel-deploy/shop-site-a" || cfgA.Target.ServiceUser != "shop-site-a" {
 		t.Fatalf("unexpected site-a config: %+v", cfgA)
 	}
-	if cfgB.App != "shop-site-b" || filepath.Base(cfgB.PackagePath) != "shop-site-b.pkg" || cfgB.Services["web"].Listen != "127.0.0.1:8082" {
+	if cfgB.App != "shop-site-b" || filepath.Base(cfgB.PackagePath) != "shop-site-b.pkg" || cfgB.Services["web"].Listen != "127.0.0.1:8082" ||
+		cfgB.Target.RemoteDir != "/var/www/shop-site-b" || cfgB.Target.StateDir != "/var/lib/laravel-deploy/shop-site-b" || cfgB.Target.ServiceUser != "shop-site-b" {
 		t.Fatalf("unexpected site-b config: %+v", cfgB)
 	}
 
