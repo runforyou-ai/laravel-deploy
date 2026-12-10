@@ -9,7 +9,6 @@ import (
 
 	"github.com/dustin/go-humanize"
 	"github.com/runforyou-ai/laravel-deploy/internal/daemon"
-	"github.com/runforyou-ai/laravel-deploy/internal/remote"
 	"github.com/spf13/cobra"
 )
 
@@ -23,13 +22,13 @@ func newStatusCmd(opts *rootOptions) *cobra.Command {
 		Short:   "查看守护进程、服务实例、调度任务与活跃连接状态",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := opts.loadTargetConfig(rf.target)
+			cfg, targetName, err := opts.loadAutoTargetConfig(rf.target)
 			if err != nil {
 				return err
 			}
 			out := cmd.OutOrStdout()
-			if rf.target != "" {
-				results, err := remote.NewDeployer(nil).RemoteStatusHosts(cmd.Context(), cfg, rf.host)
+			if targetName != "" {
+				results, err := opts.newDeployer(out).RemoteStatusHosts(cmd.Context(), cfg, rf.host)
 				if err != nil {
 					return err
 				}
@@ -74,7 +73,7 @@ func newStatusCmd(opts *rootOptions) *cobra.Command {
 			return nil
 		},
 	}
-	rf.bind(cmd, false)
+	rf.bind(cmd)
 	cmd.Flags().BoolVar(&asJSON, "json", false, "以 JSON 格式输出状态")
 	return cmd
 }

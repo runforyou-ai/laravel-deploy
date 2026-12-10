@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/runforyou-ai/laravel-deploy/internal/config"
 	"github.com/runforyou-ai/laravel-deploy/internal/daemon"
+	"github.com/runforyou-ai/laravel-deploy/internal/project"
 )
 
 type uploadRecord struct {
@@ -174,6 +176,7 @@ func TestDeployerInitPackageDeployAndRestart(t *testing.T) {
 	}
 	joinedSSH := strings.Join(cmds, "\n")
 	for _, want := range []string{
+		"useradd --system",
 		"sudo mkdir -p '/srv/apps/demo-app' '/srv/apps/demo-app/data'",
 		"sudo chown -R 'appuser':'appuser' '/srv/apps/demo-app'",
 		"sudo install -m 0755 '/tmp/laravel-deploy-deploy-demo-app.bin' '/usr/local/bin/laravel-deploy'",
@@ -316,6 +319,166 @@ func TestDeployerGitSource(t *testing.T) {
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("Git Deploy missing ssh command %q:\n%s", want, joined)
+		}
+	}
+}
+
+func TestInitResolvesArchBinaryAndDeployAutoInitsFreshHost(t *testing.T) {
+	cfg, dir := newTestDeployConfig(t)
+	resolvedBin := filepath.Join(dir, "resolved-linux-arm64")
+	if err := os.WriteFile(resolvedBin, []byte("arm64-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	pkgMeta, pkgPath, err := project.BuildAndPack(context.Background(), cfg, project.BuildPackOptions{SkipBuild: true})
+	if err != nil {
+		t.Fatalf("BuildAndPack failed: %v", err)
+	}
+
+	initialized := false
+	var resolverArch string
+	runner := &fakeRunner{
+		sshHandler: func(_ config.TargetConfig, cmd string, stdout, _ io.Writer) error {
+			switch {
+			case strings.Contains(cmd, "test -f '/etc/systemd/system/"):
+				if !initialized {
+					return errors.New("not initialized")
+				}
+				return nil
+			case strings.HasPrefix(cmd, "test -x "):
+				return errors.New("missing binary")
+			case cmd == "uname -m":
+				_, _ = stdout.Write([]byte("aarch64\n"))
+				return nil
+			case strings.Contains(cmd, "systemctl enable"):
+				initialized = true
+				return nil
+			case strings.Contains(cmd, "systemctl is-active"):
+				return errors.New("inactive")
+			case strings.Contains(cmd, " status -c "):
+				b, _ := json.Marshal(daemon.StatusResponse{CurrentReleaseID: pkgMeta.ReleaseID})
+				_, _ = stdout.Write(b)
+				return nil
+			default:
+				return nil
+			}
+		},
+	}
+
+	d := NewDeployer(runner)
+	d.BinaryResolver = func(_ context.Context, goarch string) (string, func(), error) {
+		resolverArch = goarch
+		return resolvedBin, func() {}, nil
+	}
+
+	// 跳过单独 init，直接执行首次 deploy。
+	meta, err := d.Deploy(context.Background(), cfg, DeployOptions{PackagePath: pkgPath})
+	if err != nil {
+		t.Fatalf("Deploy on fresh host failed: %v", err)
+	}
+	if resolverArch != "arm64" {
+		t.Fatalf("expected resolver arch arm64, got %q", resolverArch)
+	}
+	if !initialized {
+		t.Fatal("expected Deploy to automatically run init on fresh host")
+	}
+	if meta.ReleaseID != pkgMeta.ReleaseID {
+		t.Fatalf("unexpected ReleaseID: got %q, want %q", meta.ReleaseID, pkgMeta.ReleaseID)
+	}
+
+	var cmds []string
+	for _, call := range runner.sshCalls {
+		cmds = append(cmds, call.cmd)
+	}
+	joined := strings.Join(cmds, "\n")
+	for _, want := range []string{
+		"useradd --system",
+		"sudo install -m 0755 '/tmp/laravel-deploy-deploy-demo-app.bin' '/usr/local/bin/laravel-deploy'",
+		"sudo systemctl daemon-reload",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("auto-init Deploy missing %q:\n%s", want, joined)
+		}
+	}
+}
+
+func TestEnvPushAndPull(t *testing.T) {
+	cfg, dir := newTestDeployConfig(t)
+	runner := &fakeRunner{
+		sshHandler: func(_ config.TargetConfig, cmd string, stdout, _ io.Writer) error {
+			if strings.Contains(cmd, "cat '/srv/apps/demo-app/demo-app.env'") {
+				_, _ = stdout.Write([]byte("APP_KEY=secret\n"))
+			}
+			return nil
+		},
+	}
+	d := NewDeployer(runner)
+	ctx := context.Background()
+
+	if err := d.PushEnv(ctx, cfg, "", ""); err != nil {
+		t.Fatalf("PushEnv failed: %v", err)
+	}
+	if len(runner.uploads) != 1 {
+		t.Fatalf("expected 1 upload from PushEnv, got %d", len(runner.uploads))
+	}
+
+	outFile := filepath.Join(dir, "pulled.env")
+	dest, err := d.PullEnv(ctx, cfg, "", outFile, nil)
+	if err != nil || dest != outFile {
+		t.Fatalf("PullEnv file failed: dest=%q err=%v", dest, err)
+	}
+	data, err := os.ReadFile(outFile)
+	if err != nil || string(data) != "APP_KEY=secret\n" {
+		t.Fatalf("unexpected pulled env: %q, err=%v", string(data), err)
+	}
+
+	var buf bytes.Buffer
+	if _, err := d.PullEnv(ctx, cfg, "", "-", &buf); err != nil || buf.String() != "APP_KEY=secret\n" {
+		t.Fatalf("PullEnv stdout = %q, err = %v", buf.String(), err)
+	}
+}
+
+func TestDoctorArchMismatchAndHealthyHost(t *testing.T) {
+	cfg, _ := newTestDeployConfig(t)
+	cfg.Build.Arch = "amd64"
+
+	runner := &fakeRunner{
+		sshHandler: func(_ config.TargetConfig, cmd string, stdout, _ io.Writer) error {
+			switch {
+			case cmd == "uname -s && uname -m":
+				_, _ = stdout.Write([]byte("Linux\naarch64\n"))
+			case strings.Contains(cmd, "--version"):
+				_, _ = stdout.Write([]byte("laravel-deploy 0.3.0\n"))
+			case strings.HasPrefix(cmd, "df -Ph"):
+				_, _ = stdout.Write([]byte("24G 可用 (已用 12%)\n"))
+			}
+			return nil
+		},
+	}
+	d := NewDeployer(runner)
+
+	checks, err := d.Doctor(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatalf("Doctor failed: %v", err)
+	}
+	foundMismatch := false
+	for _, chk := range checks {
+		if chk.Name == "操作系统与架构" && chk.Status == DoctorFail && strings.Contains(chk.Detail, "linux/arm64") {
+			foundMismatch = true
+		}
+	}
+	if !foundMismatch {
+		t.Fatalf("expected Doctor to report arch mismatch fail, got %+v", checks)
+	}
+
+	cfg.Build.Arch = "arm64"
+	checks, err = d.Doctor(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatalf("Doctor healthy check failed: %v", err)
+	}
+	for _, chk := range checks {
+		if strings.HasPrefix(chk.Scope, "default") && chk.Status == DoctorFail {
+			t.Fatalf("unexpected remote fail check when arch matches: %+v", chk)
 		}
 	}
 }

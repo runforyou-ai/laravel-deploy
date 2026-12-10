@@ -3,20 +3,33 @@
 
 ## 它解决什么问题
 
-`laravel-deploy` 是一个单二进制部署与进程托管工具，将零停机发布能力与 Linux `systemd` 结合，覆盖 **Laravel Go**、**Laravel Rust** 与 **Laravel PHP（FrankenPHP + Octane）** 应用。
+`laravel-deploy` 是一个单二进制部署与进程托管工具，将零停机发布能力与 Ubuntu `systemd` 结合，覆盖 **Laravel Go**、**Laravel Rust** 与 **Laravel PHP（FrankenPHP + Octane）** 应用。
 
-每台目标机器上由 `systemd` 托管一个 `laravel-deploy serve` 守护进程，对外监听固定端口对接上游负载均衡或反向代理，对内托管 `web`、`worker`、`schedule` 子进程，并管理隔离的版本目录与跨版本共享目录。
+每台目标 Ubuntu 机器上由 `systemd` 托管一个 `laravel-deploy serve` 守护进程，对外监听固定端口对接上游负载均衡或反向代理，对内托管 `web`、`worker`、`schedule` 子进程，并管理隔离的版本目录与跨版本共享目录。
 
-开发与发布侧通过本地单一 `laravel-deploy` CLI 完成完整工作流：借助 SSH 执行打包分发、远端构建、健康检查、流量切换、多机滚动发布、远程运维执行与快速版本回滚。
+开发与发布侧通过本机（macOS Apple Silicon）单一 `laravel-deploy` CLI 完成完整工作流：一行安装、交互式初始化配置、环境体检、SSH 分发打包、健康检查、原子流量切换、多机滚动发布与快速回滚。
 
 
 ## 快速上手
 
-在项目根目录创建 `laravel-deploy.yaml`，声明应用构建方式与托管服务：
+在本机执行一行命令安装最新版 `laravel-deploy`（自动校验 SHA256 并安装到 `/usr/local/bin` 或 `~/.local/bin`）：
+
+```shell
+curl -fsSL https://raw.githubusercontent.com/runforyou-ai/laravel-deploy/main/install.sh | sh
+```
+
+进入 Laravel 项目根目录运行向导命令。`setup` 自动识别 `go.mod`、`Cargo.toml`、`composer.json`、`package.json`、迁移目录与 Git 仓库信息，并通过交互表单生成 `laravel-deploy.yaml` 与 `deploy/targets/prod/laravel-deploy.yaml`（传入 `-y` 按探测默认值直接落盘）：
+
+```shell
+laravel-deploy setup
+```
+
+生成后的 `laravel-deploy.yaml` 示例结构：
 
 ```yaml
 app: my-app
 runtime: go
+default_target: prod
 source: package
 shared_dirs:
   - storage
@@ -49,7 +62,7 @@ services:
     command: ["schedule:run"]
 ```
 
-在 `deploy/targets/prod/laravel-deploy.yaml` 填写目标服务器信息：
+对应的 `deploy/targets/prod/laravel-deploy.yaml` 目标文件：
 
 ```yaml
 host: deploy@10.0.0.11
@@ -60,26 +73,26 @@ deploy_bin: /usr/local/bin/laravel-deploy
 env_file: .env
 ```
 
-编译适用于目标服务器的二进制文件并初始化服务器。`init` 会创建远端应用目录、上传安装 `laravel-deploy`，同时渲染并启用对应的 `systemd` unit：
+推送生产环境 `.env` 并体检本机工具链与目标 Ubuntu 服务器前提：
 
 ```shell
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/laravel-deploy-linux .
-laravel-deploy init -t prod --deploy-bin /tmp/laravel-deploy-linux
+laravel-deploy env push
+laravel-deploy doctor
 ```
 
-执行发布命令完成一次零停机上线：
+执行发布命令完成首次初始化与零停机上线：
 
 ```shell
-laravel-deploy deploy -t prod
+laravel-deploy deploy
 ```
 
-发布启动后，`laravel-deploy` 在本地完成构建并打包为单文件 `.pkg` 上传至目标服务器（`source: git` 模式则在远端隔离版本目录拉取指定分支或引用并执行构建命令），同时自动将 `shared_dirs` 挂载到新版本目录中。
+当目标目录仅有一套环境或在配置中设置了 `default_target` 时，`deploy`、`status`、`logs`、`rollback`、`exec` 等命令自动命中默认目标，多环境场景使用 `-t <target>` 切换目标。
 
-随后，`web` 服务在临时回环端口拉起新版本实例并立即发起 HTTP 健康检查。当探针收到 `2xx` 响应时，内置反向代理将全部新流量原子切换至新版本实例。
+发布全新 Ubuntu 节点时，守护进程会先自动创建 `service_user` 与目录结构、探测远端 `amd64`/`arm64` 架构并从本机缓存分发同版本 `laravel-deploy` 二进制、同步裁剪后的配置并启用 `systemd` unit，随后无缝进入首次上线流程。
 
-切换完成后，守护进程在后台等待旧版本处理完所有在途请求，再向旧实例发送优雅退出信号，保证进行中的请求完整返回。若新版本启动失败或健康检查超时，本次发布立即中止并返回非零退出码，线上流量继续由当前健康版本承接。
+在发布构建与切换阶段，`laravel-deploy` 在本地完成构建打包为单文件 `.pkg` 并上传（`source: git` 模式则在远端隔离版本目录拉取分支与构建），自动挂载 `shared_dirs`；随后在临时回环端口拉起新版本 `web` 并探活，收到 `2xx` 后将全部新流量原子切换至新版本，同时在后台等待旧版本排空在途请求后优雅退出。若新版本启动失败或健康检查超时，本次发布立即中止并返回非零退出码，线上流量继续由当前健康版本承接。
 
-运行 `laravel-deploy help` 或 `laravel-deploy help <command>` 可查看任意子命令的完整选项说明。
+运行 `laravel-deploy help` 或 `laravel-deploy help <command>` 可查看完整选项；传入 `-v` 或 `--verbose` 可输出完整底层调试日志。
 
 ### 自定义健康检查与流式响应
 
@@ -162,6 +175,7 @@ rollout:
 ```yaml
 app: shop
 runtime: php
+default_target: prod
 source: git
 executable: /usr/local/bin/frankenphp
 shared_dirs:
@@ -220,37 +234,40 @@ hosts:
 
 ### 资源限制、内存自愈与 systemd 集成
 
-在 Linux 宿主机上，`laravel-deploy` 直接写入 `cgroup v2` 子组为不同服务实施硬性资源隔离：`memory_limit` 写入 `memory.max`，`cpu_cores` 换算为 `cpu.max` 配额。同时支持按服务配置 `nice` 调度优先级与 `oom_score_adj`（守护进程保持 `OOMScoreAdjust=-500`，子进程默认 `0`）。
+在 Ubuntu 宿主机上，`laravel-deploy` 直接写入 `cgroup v2` 子组为不同服务实施硬性资源隔离：`memory_limit` 写入 `memory.max`，`cpu_cores` 换算为 `cpu.max` 配额。同时支持按服务配置 `nice` 调度优先级与 `oom_score_adj`（守护进程保持 `OOMScoreAdjust=-500`，子进程默认 `0`）。
 
 守护进程按 `memory_check_interval`（默认 `10s`）统计各个服务进程组（包含 FrankenPHP 多进程等子进程树）的 RSS 总占用。当连续两次采样超过 `max_memory_restart` 软阈值时，触发自动零停机自轮转释放内存。
 
-在进程树层面，由 `init` 或 `install` 生成的 `systemd` unit 默认开启 `Type=notify` 启动上报、`WatchdogSec=30s` 看门狗保活与 `Delegate=yes` cgroup 委派权限，子进程输出同时通过滚动日志文件进行切分与 gzip 归档。
+在进程树层面，由 `init` 或首次 `deploy` 生成的 `systemd` unit 默认开启 `Type=notify` 启动上报、`WatchdogSec=30s` 看门狗保活与 `Delegate=yes` cgroup 委派权限，子进程输出同时通过滚动日志文件进行切分与 gzip 归档。
 
 
 ## 日常运维命令
 
-远程运维与节点点控（支持通过 `--host <name>` 筛选单台节点）：
+远程部署、体检与节点点控（单目标或已配置 `default_target` 时可省略 `-t`，多节点可通过 `--host <name>` 筛选）：
 
 ```shell
-laravel-deploy status -t prod [--host web-1] [--json]
-laravel-deploy logs -t prod [--host worker-1] -f -n 200
-laravel-deploy exec -t prod [--host web-1] -- route:list
-laravel-deploy run migrate -t prod [--host web-1]
-laravel-deploy reload -t prod [--host web-1] [--ref main]
-laravel-deploy rollback -t prod [--host web-1] [--release <id>]
-laravel-deploy restart -t prod [--host web-1]
-laravel-deploy deploy -t prod [--host web-2] [--package app.pkg] [--ref v1.2.3] [--skip-build]
+laravel-deploy setup [-y] [--force]
+laravel-deploy doctor [-t prod] [--host web-1] [--json]
+laravel-deploy env push [-t prod] [--host web-1] [-f .env.prod]
+laravel-deploy env pull [-t prod] [--host web-1] [-o -]
+laravel-deploy deploy [-t prod] [--host web-2] [--package app.pkg] [--ref v1.2.3] [--skip-build]
+laravel-deploy init [-t prod] [--upgrade-deploy]
+laravel-deploy status [-t prod] [--host web-1] [--json]
+laravel-deploy logs [-t prod] [--host worker-1] -f -n 200
+laravel-deploy exec [-t prod] [--host web-1] -- route:list
+laravel-deploy run migrate [-t prod] [--host web-1]
+laravel-deploy reload [-t prod] [--host web-1] [--ref main]
+laravel-deploy rollback [-t prod] [--host web-1] [--release <id>]
+laravel-deploy restart [-t prod] [--host web-1]
 ```
 
-本地打包、单机托管与辅助工具：
+本机自升级、打包、单机托管与辅助工具：
 
 ```shell
+laravel-deploy upgrade [--version v0.3.0] [--force]
 laravel-deploy pack [-c laravel-deploy.yaml] [-o app.pkg]
 laravel-deploy serve [-c laravel-deploy.yaml]
-laravel-deploy reload [-c laravel-deploy.yaml] [--package app.pkg] [--ref main]
-laravel-deploy rollback [-c laravel-deploy.yaml] [--release <id>]
-laravel-deploy exec [-c laravel-deploy.yaml] -- migrate --force
-laravel-deploy render -t prod
+laravel-deploy render [-t prod]
 laravel-deploy install [-c laravel-deploy.yaml] [--user appuser]
 laravel-deploy completion zsh
 ```
@@ -258,25 +275,28 @@ laravel-deploy completion zsh
 
 ## 构建与安装
 
-在本地具备 Go 开发环境时直接从源码构建：
+在 macOS（Apple Silicon）或 Ubuntu 通过安装脚本一键安装并校验 SHA256：
+
+```shell
+curl -fsSL https://raw.githubusercontent.com/runforyou-ai/laravel-deploy/main/install.sh | sh
+```
+
+日常版本升级直接执行：
+
+```shell
+laravel-deploy upgrade
+```
+
+从源码构建或交叉编译：
 
 ```shell
 go build -o laravel-deploy .
-```
-
-交叉编译用于在 Linux 服务器上运行的静态二进制文件：
-
-```shell
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o laravel-deploy-linux .
-```
-
-也可直接通过 `go install` 安装：
-
-```shell
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o laravel-deploy-linux-amd64 .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o laravel-deploy-linux-arm64 .
 go install github.com/runforyou-ai/laravel-deploy@latest
 ```
 
-平台支持涵盖 Linux 生产部署与 macOS 本地开发，操作系统差异实现集中于 `internal/process/os_*.go`，其中 `internal/process/os_windows.go` 提供 Windows 平台编译桩以支持跨平台编译检查（`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...`）。
+平台支持涵盖 Ubuntu 生产部署与 macOS 本地开发，操作系统差异实现集中于 `internal/process/os_*.go`，其中 `internal/process/os_windows.go` 提供 Windows 平台编译桩以支持跨平台编译检查（`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...`）。
 
 
 ## 参考示例

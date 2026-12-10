@@ -5,7 +5,6 @@ import (
 	"os/exec"
 
 	"github.com/runforyou-ai/laravel-deploy/internal/daemon"
-	"github.com/runforyou-ai/laravel-deploy/internal/remote"
 	"github.com/spf13/cobra"
 )
 
@@ -19,12 +18,12 @@ func newExecCmd(opts *rootOptions) *cobra.Command {
 		Short:   "在当前或指定版本目录与环境变量下运行子命令",
 		Args:    cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := opts.loadTargetConfig(rf.target)
+			cfg, targetName, err := opts.loadAutoTargetConfig(rf.target)
 			if err != nil {
 				return err
 			}
-			if rf.target != "" {
-				err = remote.NewDeployer(nil).RemoteExec(cmd.Context(), cfg, rf.host, releaseID, args)
+			if targetName != "" {
+				err = opts.newDeployer(cmd.OutOrStdout()).RemoteExec(cmd.Context(), cfg, rf.host, releaseID, args)
 			} else {
 				err = daemon.Exec(cmd.Context(), cfg, releaseID, args)
 			}
@@ -38,7 +37,7 @@ func newExecCmd(opts *rootOptions) *cobra.Command {
 			return nil
 		},
 	}
-	rf.bind(cmd, false)
+	rf.bind(cmd)
 	cmd.Flags().StringVar(&releaseID, "release", "", "指定版本标识")
 	return cmd
 }

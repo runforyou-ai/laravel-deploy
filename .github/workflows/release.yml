@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布标签（例如 v0.3.0）'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Go 工具链
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: 运行全部测试
+        run: go test ./...
+
+      - name: 编译静态二进制并生成校验文件
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          LDFLAGS="-s -w -X github.com/runforyou-ai/laravel-deploy/cmd.Version=${VERSION}"
+          mkdir -p dist
+
+          build_target() {
+            local os="$1"
+            local arch="$2"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="$LDFLAGS" -o "dist/laravel-deploy_${os}_${arch}" .
+          }
+
+          build_target darwin arm64
+          build_target linux amd64
+          build_target linux arm64
+
+          (cd dist && sha256sum laravel-deploy_* > checksums.txt)
+
+      - name: 发布 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* --target "${{ github.sha }}" --title "$TAG" --generate-notes

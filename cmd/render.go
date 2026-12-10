@@ -18,12 +18,12 @@ func newRenderCmd(opts *rootOptions) *cobra.Command {
 		Short:   "输出 systemd unit 配置模板",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := opts.loadTargetConfig(rf.target)
+			cfg, targetName, err := opts.loadAutoTargetConfig(rf.target)
 			if err != nil {
 				return err
 			}
 			renderCfg := cfg
-			if rf.target != "" {
+			if targetName != "" {
 				hosts, err := cfg.ResolveHosts(rf.host)
 				if err != nil {
 					return err
@@ -50,7 +50,7 @@ func newRenderCmd(opts *rootOptions) *cobra.Command {
 			return nil
 		},
 	}
-	rf.bind(cmd, false)
+	rf.bind(cmd)
 	cmd.Flags().StringVar(&user, "user", "", "覆盖 systemd 运行用户")
 	cmd.Flags().StringVar(&deployBin, "deploy-bin", "", "覆盖 laravel-deploy 可执行文件路径")
 	cmd.Flags().StringVar(&configPathOpt, "config-path", "", "覆盖 unit 中使用的 laravel-deploy.yaml 路径")

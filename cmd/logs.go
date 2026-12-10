@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"github.com/runforyou-ai/laravel-deploy/internal/remote"
 	"github.com/spf13/cobra"
 )
 
@@ -16,14 +15,14 @@ func newLogsCmd(opts *rootOptions) *cobra.Command {
 		Short:   "通过 journalctl 查看远程 systemd 日志",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := opts.loadTargetConfig(rf.target)
+			cfg, _, err := opts.loadRequiredTargetConfig(rf.target)
 			if err != nil {
 				return err
 			}
-			return remote.NewDeployer(nil).RemoteLogs(cmd.Context(), cfg, rf.host, follow, lines)
+			return opts.newDeployer(cmd.OutOrStdout()).RemoteLogs(cmd.Context(), cfg, rf.host, follow, lines)
 		},
 	}
-	rf.bind(cmd, true)
+	rf.bind(cmd)
 	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "持续跟踪最新日志")
 	cmd.Flags().IntVarP(&lines, "lines", "n", 100, "显示末尾日志行数")
 	return cmd

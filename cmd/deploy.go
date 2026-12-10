@@ -18,11 +18,11 @@ func newDeployCmd(opts *rootOptions) *cobra.Command {
 		Short:   "严格按 hosts 顺序零停机滚动发布",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := opts.loadTargetConfig(rf.target)
+			cfg, targetName, err := opts.loadRequiredTargetConfig(rf.target)
 			if err != nil {
 				return err
 			}
-			meta, err := remote.NewDeployer(nil).Deploy(cmd.Context(), cfg, remote.DeployOptions{
+			meta, err := opts.newDeployer(cmd.OutOrStdout()).Deploy(cmd.Context(), cfg, remote.DeployOptions{
 				HostFilter:  rf.host,
 				PackagePath: pkgPath,
 				GitRef:      gitRef,
@@ -32,11 +32,11 @@ func newDeployCmd(opts *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "发布成功: %s -> %s (版本: %s)\n", cfg.App, rf.target, meta.ReleaseID)
+			fmt.Fprintf(cmd.OutOrStdout(), "发布成功: %s -> %s (版本: %s)\n", cfg.App, targetName, meta.ReleaseID)
 			return nil
 		},
 	}
-	rf.bind(cmd, true)
+	rf.bind(cmd)
 	cmd.Flags().StringVar(&pkgPath, "package", "", "直接发布指定的本地 .pkg 文件")
 	cmd.Flags().StringVar(&gitRef, "ref", "", "source=git 时指定发布分支、标签或提交哈希")
 	cmd.Flags().BoolVar(&skipBuild, "skip-build", false, "跳过 build.command 直接打包现有产物")

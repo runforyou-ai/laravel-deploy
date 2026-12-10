@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	"github.com/runforyou-ai/laravel-deploy/internal/daemon"
-	"github.com/runforyou-ai/laravel-deploy/internal/remote"
 	"github.com/spf13/cobra"
 )
 
@@ -18,12 +17,12 @@ func newReloadCmd(opts *rootOptions) *cobra.Command {
 		Short:   "加载新应用包或 Git 引用并按 rollout 编排零停机热切换",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := opts.loadTargetConfig(rf.target)
+			cfg, targetName, err := opts.loadAutoTargetConfig(rf.target)
 			if err != nil {
 				return err
 			}
-			if rf.target != "" {
-				return remote.NewDeployer(nil).RemoteReloadHosts(cmd.Context(), cfg, rf.host, pkgPath, gitRef)
+			if targetName != "" {
+				return opts.newDeployer(cmd.OutOrStdout()).RemoteReloadHosts(cmd.Context(), cfg, rf.host, pkgPath, gitRef)
 			}
 			client, err := daemon.NewClient(cfg.AdminFile())
 			if err != nil {
@@ -40,7 +39,7 @@ func newReloadCmd(opts *rootOptions) *cobra.Command {
 			return nil
 		},
 	}
-	rf.bind(cmd, false)
+	rf.bind(cmd)
 	cmd.Flags().StringVar(&pkgPath, "package", "", "覆盖加载的应用包路径")
 	cmd.Flags().StringVar(&gitRef, "ref", "", "指定 Git 分支、标签或提交哈希")
 	return cmd

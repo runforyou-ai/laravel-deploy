@@ -208,6 +208,7 @@ func (c *Config) ConfigForHost(rh ResolvedHost) (*Config, error) {
 // RenderRemoteYAML 生成部署到远程目录的独立 laravel-deploy.yaml 内容。
 func (c *Config) RenderRemoteYAML(remoteDir string, hasRemoteEnv bool) ([]byte, error) {
 	remoteCfg := *c
+	remoteCfg.DefaultTarget = ""
 	remoteCfg.PackagePath = filepath.ToSlash(filepath.Join(remoteDir, c.App+".pkg"))
 	remoteCfg.DataDir = filepath.ToSlash(filepath.Join(remoteDir, "data"))
 	remoteCfg.CurrentLink = filepath.ToSlash(filepath.Join(remoteDir, "current"))

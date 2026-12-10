@@ -13,7 +13,7 @@ func TestCobraCLIHelpVersionRenderMixedFlagsAndErrors(t *testing.T) {
 	if code := ExecuteArgs([]string{"help"}, &out, &errBuf); code != 0 {
 		t.Fatalf("help exit code = %d, err = %s", code, errBuf.String())
 	}
-	for _, want := range []string{"核心命令:", "远程部署与运维:", "completion", "restart"} {
+	for _, want := range []string{"核心命令:", "远程部署与运维:", "setup", "upgrade", "env", "doctor", "completion", "restart"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("help output missing %q:\n%s", want, out.String())
 		}
@@ -21,7 +21,7 @@ func TestCobraCLIHelpVersionRenderMixedFlagsAndErrors(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if code := ExecuteArgs([]string{"--version"}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "laravel-deploy "+version) {
+	if code := ExecuteArgs([]string{"--version"}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "laravel-deploy "+Version) {
 		t.Fatalf("version failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 
@@ -78,10 +78,11 @@ hosts:
 		t.Fatal(err)
 	}
 
+	// 单目标目录自动推断唯一目标 prod。
 	out.Reset()
 	errBuf.Reset()
-	if code := ExecuteArgs([]string{"render", "--config", cfgPath, "--target", "prod"}, &out, &errBuf); code != 0 {
-		t.Fatalf("render failed: code=%d err=%s", code, errBuf.String())
+	if code := ExecuteArgs([]string{"render", "--config", cfgPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("render with single inferred target failed: code=%d err=%s", code, errBuf.String())
 	}
 	rendered := out.String()
 	for _, want := range []string{"User=appuser", "TimeoutStopSec=105s", "Type=notify", "WatchdogSec=30s", "Delegate=yes"} {
@@ -90,13 +91,22 @@ hosts:
 		}
 	}
 
+	// 新增第二套目标 staging 后，未传 -t 时远程命令拒绝含糊推断。
+	stagingDir := filepath.Join(dir, "deploy", "targets", "staging")
+	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stagingDir, "laravel-deploy.yaml"), []byte(targetYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	out.Reset()
 	errBuf.Reset()
 	if code := ExecuteArgs([]string{"run", "-c", cfgPath}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "migrate") {
 		t.Fatalf("run list failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 
-	// 验证 shell 任务缺少 -t 时提示需要目标参数。
+	// 验证 shell 任务未指定默认目标时提示需要 -t/--target。
 	out.Reset()
 	errBuf.Reset()
 	if code := ExecuteArgs([]string{"run", "remote-df", "-c", cfgPath}, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "需要通过 -t/--target") {
@@ -112,8 +122,31 @@ hosts:
 
 	out.Reset()
 	errBuf.Reset()
-	if code := ExecuteArgs([]string{"restart", "-c", cfgPath}, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "target") {
-		t.Fatalf("expected restart without -t to fail required target validation, got code=%d err=%q", code, errBuf.String())
+	if code := ExecuteArgs([]string{"restart", "-c", cfgPath}, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "多个部署目标") {
+		t.Fatalf("expected restart without -t across multiple targets to fail, got code=%d err=%q", code, errBuf.String())
+	}
+
+	// 验证 setup -y 在新项目目录自动生成项目与目标配置。
+	setupDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(setupDir, "go.mod"), []byte("module acme/app\nrequire go.laravel.com/framework v0.10.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setupCfg := filepath.Join(setupDir, "laravel-deploy.yaml")
+	out.Reset()
+	errBuf.Reset()
+	if code := ExecuteArgs([]string{"setup", "-y", "-c", setupCfg, "--host", "deploy@10.9.9.9", "--arch", "arm64"}, &out, &errBuf); code != 0 {
+		t.Fatalf("setup -y failed: code=%d err=%s", code, errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(setupDir, "deploy", "targets", "prod", "laravel-deploy.yaml")); err != nil {
+		t.Fatalf("setup missing target file: %v", err)
+	}
+
+	for _, helpCmd := range [][]string{{"upgrade", "--help"}, {"doctor", "--help"}, {"env", "--help"}} {
+		out.Reset()
+		errBuf.Reset()
+		if code := ExecuteArgs(helpCmd, &out, &errBuf); code != 0 {
+			t.Fatalf("help %v failed: code=%d err=%s", helpCmd, code, errBuf.String())
+		}
 	}
 
 	out.Reset()

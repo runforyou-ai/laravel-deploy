@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -306,5 +307,82 @@ func TestValidationErrors(t *testing.T) {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestTargetDiscoveryAndInference(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "laravel-deploy.yaml")
+	baseYAML := "app: demo\nservices:\n  web:\n    mode: web\n    listen: 127.0.0.1:8080\n"
+	if err := os.WriteFile(cfgPath, []byte(baseYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveTargetName(cfg, ""); err == nil {
+		t.Fatal("expected error when no targets exist")
+	}
+	if _, isRemote, err := InferOptionalTarget(cfg, ""); err != nil || isRemote {
+		t.Fatalf("expected local mode when no targets exist, got isRemote=%v err=%v", isRemote, err)
+	}
+
+	prodDir := filepath.Join(dir, "deploy", "targets", "prod")
+	if err := os.MkdirAll(prodDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prodDir, "laravel-deploy.yaml"), []byte("host: deploy@1.2.3.4\nremote_dir: /srv/apps/demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := ResolveTargetName(cfg, ""); err != nil || got != "prod" {
+		t.Fatalf("expected single target prod, got (%q, %v)", got, err)
+	}
+	if got, isRemote, err := InferOptionalTarget(cfg, ""); err != nil || !isRemote || got != "prod" {
+		t.Fatalf("expected auto remote target prod, got (%q, %v, %v)", got, isRemote, err)
+	}
+
+	// 本地守护进程 admin.json 存在时优先命中本地模式。
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.AdminFile(), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, isRemote, err := InferOptionalTarget(cfg, ""); err != nil || isRemote {
+		t.Fatalf("expected local daemon precedence over target discovery, got isRemote=%v err=%v", isRemote, err)
+	}
+	_ = os.Remove(cfg.AdminFile())
+
+	stagingDir := filepath.Join(dir, "deploy", "targets", "staging")
+	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stagingDir, "laravel-deploy.yaml"), []byte("host: deploy@1.2.3.5\nremote_dir: /srv/apps/demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	discovered, err := DiscoverTargets(dir)
+	if err != nil || !slices.Equal(discovered, []string{"prod", "staging"}) {
+		t.Fatalf("DiscoverTargets = (%v, %v)", discovered, err)
+	}
+	if _, err := ResolveTargetName(cfg, ""); err == nil {
+		t.Fatal("expected error with multiple targets and no default_target")
+	}
+	if _, isRemote, err := InferOptionalTarget(cfg, ""); err != nil || isRemote {
+		t.Fatalf("expected ambiguity to stay local for optional target, got isRemote=%v err=%v", isRemote, err)
+	}
+
+	cfg.DefaultTarget = "staging"
+	if got, err := ResolveTargetName(cfg, ""); err != nil || got != "staging" {
+		t.Fatalf("expected default_target staging, got (%q, %v)", got, err)
+	}
+	if got, isRemote, err := InferOptionalTarget(cfg, ""); err != nil || !isRemote || got != "staging" {
+		t.Fatalf("expected optional default_target staging, got (%q, %v, %v)", got, isRemote, err)
+	}
+	if got, err := ResolveTargetName(cfg, "prod"); err != nil || got != "prod" {
+		t.Fatalf("expected explicit override prod, got (%q, %v)", got, err)
 	}
 }

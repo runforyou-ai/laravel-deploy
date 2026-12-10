@@ -8,7 +8,6 @@ import (
 
 	"github.com/runforyou-ai/laravel-deploy/internal/daemon"
 	"github.com/runforyou-ai/laravel-deploy/internal/project"
-	"github.com/runforyou-ai/laravel-deploy/internal/remote"
 	"github.com/spf13/cobra"
 )
 
@@ -21,7 +20,7 @@ func newRunCmd(opts *rootOptions) *cobra.Command {
 		Short:   "列出或执行 laravel-deploy.yaml 中声明的命名任务",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := opts.loadTargetConfig(rf.target)
+			cfg, targetName, err := opts.loadAutoTargetConfig(rf.target)
 			if err != nil {
 				return err
 			}
@@ -53,13 +52,13 @@ func newRunCmd(opts *rootOptions) *cobra.Command {
 			case task.Local != "":
 				return project.RunLocalCommand(cmd.Context(), cfg.ConfigDir, nil, task.Local)
 			case task.Shell != "":
-				if rf.target == "" {
+				if targetName == "" {
 					return errors.New("shell 类型任务需要通过 -t/--target 指定远程部署目标")
 				}
-				return remote.NewDeployer(nil).RunRemoteShell(cmd.Context(), cfg, rf.host, task.Shell)
+				return opts.newDeployer(out).RunRemoteShell(cmd.Context(), cfg, rf.host, task.Shell)
 			case len(task.App) > 0:
-				if rf.target != "" {
-					return remote.NewDeployer(nil).RemoteExec(cmd.Context(), cfg, rf.host, "", task.App)
+				if targetName != "" {
+					return opts.newDeployer(out).RemoteExec(cmd.Context(), cfg, rf.host, "", task.App)
 				}
 				return daemon.Exec(cmd.Context(), cfg, "", task.App)
 			default:
@@ -67,6 +66,6 @@ func newRunCmd(opts *rootOptions) *cobra.Command {
 			}
 		},
 	}
-	rf.bind(cmd, false)
+	rf.bind(cmd)
 	return cmd
 }

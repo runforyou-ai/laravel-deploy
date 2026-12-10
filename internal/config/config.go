@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -109,6 +110,7 @@ func ParseByteSize(raw string) (ByteSize, error) {
 type Config struct {
 	App                 string                   `yaml:"app"`
 	Runtime             string                   `yaml:"runtime,omitempty"`
+	DefaultTarget       string                   `yaml:"default_target,omitempty"`
 	Source              string                   `yaml:"source,omitempty"`
 	Executable          string                   `yaml:"executable,omitempty"`
 	PackagePath         string                   `yaml:"package_path,omitempty"`
@@ -337,6 +339,73 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// DiscoverTargets 扫描配置目录下的 deploy/targets/*/laravel-deploy.yaml 并返回排序后的目标名称列表。
+func DiscoverTargets(configDir string) ([]string, error) {
+	targetsDir := filepath.Join(configDir, "deploy", "targets")
+	entries, err := os.ReadDir(targetsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("scan deploy targets %s: %w", targetsDir, err)
+	}
+	var names []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		targetYAML := filepath.Join(targetsDir, entry.Name(), "laravel-deploy.yaml")
+		if info, err := os.Stat(targetYAML); err == nil && info.Mode().IsRegular() {
+			names = append(names, entry.Name())
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// ResolveTargetName 解析必填远程部署目标名称，依次读取显式参数、default_target 与唯一发现的目标。
+func ResolveTargetName(cfg *Config, explicit string) (string, error) {
+	if t := strings.TrimSpace(explicit); t != "" {
+		return t, nil
+	}
+	if t := strings.TrimSpace(cfg.DefaultTarget); t != "" {
+		return t, nil
+	}
+	targets, err := DiscoverTargets(cfg.ConfigDir)
+	if err != nil {
+		return "", err
+	}
+	switch len(targets) {
+	case 0:
+		return "", errors.New("未找到部署目标，请在 deploy/targets/<target>/laravel-deploy.yaml 中配置或通过 -t/--target 指定")
+	case 1:
+		return targets[0], nil
+	default:
+		return "", fmt.Errorf("存在多个部署目标 (%s)，请通过 -t/--target 指定或在配置中设置 default_target", strings.Join(targets, ", "))
+	}
+}
+
+// InferOptionalTarget 为支持本地与远程双模式的命令判断目标名称及是否进入远程模式。
+func InferOptionalTarget(cfg *Config, explicit string) (string, bool, error) {
+	if t := strings.TrimSpace(explicit); t != "" {
+		return t, true, nil
+	}
+	if _, err := os.Stat(cfg.AdminFile()); err == nil {
+		return "", false, nil
+	}
+	if t := strings.TrimSpace(cfg.DefaultTarget); t != "" {
+		return t, true, nil
+	}
+	targets, err := DiscoverTargets(cfg.ConfigDir)
+	if err != nil {
+		return "", false, err
+	}
+	if len(targets) == 1 {
+		return targets[0], true, nil
+	}
+	return "", false, nil
 }
 
 // LoadWithTarget 读取主配置并合并 deploy/targets/<target>/laravel-deploy.yaml 中的目标覆盖。

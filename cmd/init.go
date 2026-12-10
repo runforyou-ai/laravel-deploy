@@ -18,22 +18,22 @@ func newInitCmd(opts *rootOptions) *cobra.Command {
 		Short:   "初始化单机或多机节点目录、安装守护进程并启用 systemd 服务",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := opts.loadTargetConfig(rf.target)
+			cfg, targetName, err := opts.loadRequiredTargetConfig(rf.target)
 			if err != nil {
 				return err
 			}
-			if err := remote.NewDeployer(nil).Init(cmd.Context(), cfg, remote.InitOptions{
+			if err := opts.newDeployer(cmd.OutOrStdout()).Init(cmd.Context(), cfg, remote.InitOptions{
 				HostFilter:    rf.host,
 				DeployBinPath: deployBin,
 				UpgradeDeploy: upgradeDeploy,
 			}); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "远程目标 %s 初始化完成。\n", rf.target)
+			fmt.Fprintf(cmd.OutOrStdout(), "远程目标 %s 初始化完成。\n", targetName)
 			return nil
 		},
 	}
-	rf.bind(cmd, true)
+	rf.bind(cmd)
 	cmd.Flags().StringVar(&deployBin, "deploy-bin", "", "本地预编译的远程 laravel-deploy 二进制路径")
 	cmd.Flags().BoolVar(&upgradeDeploy, "upgrade-deploy", false, "覆盖更新远程 laravel-deploy 二进制")
 	return cmd
