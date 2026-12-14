@@ -15,6 +15,7 @@ func newSetupCmd(opts *rootOptions) *cobra.Command {
 	var force bool
 	var targetName string
 	var sshHost string
+	var proxyJump string
 	var arch string
 	var runtimeOpt string
 
@@ -36,6 +37,9 @@ func newSetupCmd(opts *rootOptions) *cobra.Command {
 			}
 			if sshHost != "" {
 				setupOpts.SSHHost = sshHost
+			}
+			if proxyJump != "" {
+				setupOpts.ProxyJump = proxyJump
 			}
 			if arch != "" {
 				setupOpts.Arch = arch
@@ -76,6 +80,7 @@ func newSetupCmd(opts *rootOptions) *cobra.Command {
 	cmd.Flags().BoolVar(&force, "force", false, "覆盖已存在的配置文件")
 	cmd.Flags().StringVarP(&targetName, "target", "t", "prod", "目标环境名称")
 	cmd.Flags().StringVar(&sshHost, "host", "", "Ubuntu SSH 地址（例如 deploy@1.2.3.4）")
+	cmd.Flags().StringVar(&proxyJump, "proxy-jump", "", "SSH 跳板机地址（例如 jump@1.2.3.4），留空则直连")
 	cmd.Flags().StringVar(&arch, "arch", "", "目标服务器架构（amd64 或 arm64）")
 	cmd.Flags().StringVar(&runtimeOpt, "runtime", "", "强制指定运行时（go、rust 或 php）")
 	return cmd

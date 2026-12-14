@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strconv"
@@ -26,6 +27,7 @@ type ExecRunner struct{}
 func (ExecRunner) RunSSH(ctx context.Context, target config.TargetConfig, command string, stdout, stderr io.Writer) error {
 	args := buildSSHArgs(target, false)
 	args = append(args, target.Host, command)
+	slog.Debug("remote: executing ssh", "host", target.Host, "proxy_jump", target.ProxyJump)
 
 	cmd := exec.CommandContext(ctx, "ssh", args...)
 	cmd.Stdin = os.Stdin
@@ -38,6 +40,7 @@ func (ExecRunner) RunSSH(ctx context.Context, target config.TargetConfig, comman
 func (ExecRunner) Upload(ctx context.Context, target config.TargetConfig, localPath, remotePath string) error {
 	args := buildSSHArgs(target, true)
 	args = append(args, localPath, fmt.Sprintf("%s:%s", target.Host, remotePath))
+	slog.Debug("remote: uploading via scp", "host", target.Host, "proxy_jump", target.ProxyJump, "remote_path", remotePath)
 
 	var stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, "scp", args...)
@@ -63,6 +66,9 @@ func buildSSHArgs(target config.TargetConfig, isSCP bool) []string {
 	}
 	if target.SSHKey != "" {
 		args = append(args, "-i", target.SSHKey)
+	}
+	if proxyJump := strings.TrimSpace(target.ProxyJump); proxyJump != "" {
+		args = append(args, "-o", "ProxyJump="+proxyJump)
 	}
 	args = append(args, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new")
 	return args

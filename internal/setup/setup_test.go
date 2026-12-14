@@ -58,6 +58,19 @@ func TestDetectProjectVariantsAndWriteFiles(t *testing.T) {
 			t.Fatalf("expected minimal default target YAML, got:\n%s", string(targetRaw))
 		}
 
+		// 验证传入 ProxyJump 时写入目标配置并可被正常加载。
+		optsWithJump := opts
+		optsWithJump.ProxyJump = "jump@203.0.113.10"
+		optsWithJump.Force = true
+		resJump, err := WriteFiles(optsWithJump)
+		if err != nil {
+			t.Fatalf("WriteFiles with proxy_jump failed: %v", err)
+		}
+		cfgJump, err := config.LoadWithTarget(resJump.ProjectConfigPath, "prod")
+		if err != nil || cfgJump.Target.ProxyJump != "jump@203.0.113.10" {
+			t.Fatalf("expected proxy_jump to load from generated target YAML, got cfg=%+v err=%v", cfgJump, err)
+		}
+
 		// 未传入 --force 时拒绝覆盖已有配置文件。
 		if _, err := WriteFiles(opts); err == nil {
 			t.Fatal("expected overwrite protection error")

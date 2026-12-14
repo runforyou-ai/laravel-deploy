@@ -43,6 +43,7 @@ type Options struct {
 
 	Target      string
 	SSHHost     string
+	ProxyJump   string
 	Arch        string
 	RemoteDir   string
 	ServiceUser string
@@ -219,6 +220,16 @@ func PromptInteractive(d DetectedProject, opts Options) (Options, error) {
 				Validate(func(v string) error {
 					if strings.TrimSpace(v) == "" {
 						return errors.New("SSH 地址不能为空")
+					}
+					return nil
+				}),
+			huh.NewInput().
+				Title("SSH 跳板机（可选）").
+				Description("经由跳板机连接时填写（如 jump@1.2.3.4 或 jump1,jump2），留空则直连").
+				Value(&opts.ProxyJump).
+				Validate(func(v string) error {
+					if strings.ContainsAny(strings.TrimSpace(v), " \t\r\n") {
+						return errors.New("跳板机地址不能包含空白字符")
 					}
 					return nil
 				}),
@@ -435,6 +446,9 @@ tasks:
 func RenderTargetYAML(opts Options) []byte {
 	var b strings.Builder
 	fmt.Fprintf(&b, "host: %s\n", opts.SSHHost)
+	if proxyJump := strings.TrimSpace(opts.ProxyJump); proxyJump != "" {
+		fmt.Fprintf(&b, "proxy_jump: %s\n", proxyJump)
+	}
 	if opts.RemoteDir != "" && opts.RemoteDir != "/var/www/"+opts.App {
 		fmt.Fprintf(&b, "remote_dir: %s\n", opts.RemoteDir)
 	}

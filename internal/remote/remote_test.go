@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -525,5 +526,97 @@ func TestDoctorArchMismatchAndHealthyHost(t *testing.T) {
 	}
 	if !foundSudoFail {
 		t.Fatalf("expected Doctor to report passwordless sudo fail, got %+v", checks)
+	}
+}
+
+func TestBuildSSHArgsProxyJump(t *testing.T) {
+	target := config.TargetConfig{
+		Host:      "ecs-user@10.0.0.2",
+		SSHPort:   2222,
+		SSHKey:    "/tmp/id_ed25519",
+		ProxyJump: "ecs-user@203.0.113.10",
+	}
+
+	sshArgs := buildSSHArgs(target, false)
+	wantSSH := []string{
+		"-p", "2222",
+		"-i", "/tmp/id_ed25519",
+		"-o", "ProxyJump=ecs-user@203.0.113.10",
+		"-o", "BatchMode=yes",
+		"-o", "StrictHostKeyChecking=accept-new",
+	}
+	if !slices.Equal(sshArgs, wantSSH) {
+		t.Fatalf("buildSSHArgs(ssh) = %v, want %v", sshArgs, wantSSH)
+	}
+
+	scpArgs := buildSSHArgs(target, true)
+	wantSCP := []string{
+		"-P", "2222",
+		"-q",
+		"-i", "/tmp/id_ed25519",
+		"-o", "ProxyJump=ecs-user@203.0.113.10",
+		"-o", "BatchMode=yes",
+		"-o", "StrictHostKeyChecking=accept-new",
+	}
+	if !slices.Equal(scpArgs, wantSCP) {
+		t.Fatalf("buildSSHArgs(scp) = %v, want %v", scpArgs, wantSCP)
+	}
+
+	plainArgs := buildSSHArgs(config.TargetConfig{Host: "ecs-user@10.0.0.2", SSHPort: 22}, false)
+	wantPlain := []string{"-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"}
+	if !slices.Equal(plainArgs, wantPlain) {
+		t.Fatalf("buildSSHArgs(plain) = %v, want %v", plainArgs, wantPlain)
+	}
+}
+
+func TestDoctorProxyJumpPassAndFailFix(t *testing.T) {
+	cfg, _ := newTestDeployConfig(t)
+	cfg.Build.Arch = "amd64"
+	cfg.Target.ProxyJump = "ecs-user@203.0.113.10"
+
+	okRunner := &fakeRunner{
+		sshHandler: func(_ config.TargetConfig, cmd string, stdout, _ io.Writer) error {
+			switch {
+			case cmd == "uname -s && uname -m":
+				_, _ = stdout.Write([]byte("Linux\nx86_64\n"))
+			case strings.Contains(cmd, "--version"):
+				_, _ = stdout.Write([]byte("laravel-deploy 0.5.2\n"))
+			case strings.HasPrefix(cmd, "df -Ph"):
+				_, _ = stdout.Write([]byte("24G 可用 (已用 12%)\n"))
+			}
+			return nil
+		},
+	}
+	checks, err := NewDeployer(okRunner).Doctor(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatalf("Doctor with proxy_jump failed: %v", err)
+	}
+	foundJumpPass := false
+	for _, chk := range checks {
+		if chk.Name == "SSH 跳板机" && chk.Status == DoctorPass && chk.Detail == "ecs-user@203.0.113.10" {
+			foundJumpPass = true
+		}
+	}
+	if !foundJumpPass {
+		t.Fatalf("expected Doctor to report SSH 跳板机 pass check, got %+v", checks)
+	}
+
+	failRunner := &fakeRunner{
+		sshHandler: func(_ config.TargetConfig, _ string, _, _ io.Writer) error {
+			return errors.New("connection refused")
+		},
+	}
+	failChecks, err := NewDeployer(failRunner).Doctor(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatalf("Doctor ssh failure returned err: %v", err)
+	}
+	foundFix := false
+	for _, chk := range failChecks {
+		if chk.Name == "SSH 连通性" && chk.Status == DoctorFail && strings.Contains(chk.Fix, "ssh -J ecs-user@203.0.113.10 deploy@10.0.0.2") {
+			foundFix = true
+		}
+	}
+	if !foundFix {
+		t.Fatalf("expected Doctor SSH failure fix to include -J jump hint, got %+v", failChecks)
 	}
 }

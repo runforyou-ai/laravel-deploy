@@ -88,16 +88,29 @@ func (d *Deployer) checkHost(ctx context.Context, cfg *config.Config, h config.R
 	target := cfg.Target
 	var checks []DoctorCheck
 
+	proxyJump := strings.TrimSpace(target.ProxyJump)
 	out, err := d.runSSHCapture(ctx, target, "uname -s && uname -m")
 	if err != nil {
+		fix := fmt.Sprintf("请确认本机可直接执行 ssh %s 完成免密登录", target.Host)
+		if proxyJump != "" {
+			fix = fmt.Sprintf("请确认本机可直接执行 ssh -J %s %s 完成免密登录", proxyJump, target.Host)
+		}
 		checks = append(checks, DoctorCheck{
 			Scope:  scope,
 			Name:   "SSH 连通性",
 			Status: DoctorFail,
 			Detail: err.Error(),
-			Fix:    fmt.Sprintf("请确认本机可直接执行 ssh %s 完成免密登录", target.Host),
+			Fix:    fix,
 		})
 		return checks
+	}
+	if proxyJump != "" {
+		checks = append(checks, DoctorCheck{
+			Scope:  scope,
+			Name:   "SSH 跳板机",
+			Status: DoctorPass,
+			Detail: proxyJump,
+		})
 	}
 
 	lines := strings.Fields(out)

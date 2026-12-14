@@ -531,3 +531,93 @@ services:
 		t.Fatalf("unexpected git override config: app=%q branch=%q", gitCfg.App, gitCfg.Git.Branch)
 	}
 }
+
+func TestProxyJumpConfigAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "laravel-deploy.yaml")
+	baseYAML := `app: demo
+services:
+  web:
+    mode: web
+    listen: 127.0.0.1:8080
+  worker:
+    mode: worker
+    command: ["queue:work"]
+`
+	if err := os.WriteFile(cfgPath, []byte(baseYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	singleDir := filepath.Join(dir, "deploy", "targets", "single")
+	if err := os.MkdirAll(singleDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(singleDir, "laravel-deploy.yaml"), []byte("host: ecs-user@10.0.0.11\nproxy_jump: ecs-user@203.0.113.10\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	singleCfg, err := LoadWithTarget(cfgPath, "single")
+	if err != nil {
+		t.Fatalf("LoadWithTarget single failed: %v", err)
+	}
+	singleHosts, err := singleCfg.ResolveHosts("")
+	if err != nil || len(singleHosts) != 1 || singleHosts[0].Target.ProxyJump != "ecs-user@203.0.113.10" {
+		t.Fatalf("unexpected single host proxy_jump: hosts=%+v err=%v", singleHosts, err)
+	}
+
+	multiDir := filepath.Join(dir, "deploy", "targets", "multi")
+	if err := os.MkdirAll(multiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	multiYAML := `hosts:
+  - name: web-1
+    host: deploy@10.0.0.11
+    proxy_jump: jump@bastion:2222
+    services: [web]
+    primary: true
+  - name: worker-1
+    host: deploy@10.0.0.13
+    services: [worker]
+`
+	if err := os.WriteFile(filepath.Join(multiDir, "laravel-deploy.yaml"), []byte(multiYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	multiCfg, err := LoadWithTarget(cfgPath, "multi")
+	if err != nil {
+		t.Fatalf("LoadWithTarget multi failed: %v", err)
+	}
+	multiHosts, err := multiCfg.ResolveHosts("")
+	if err != nil || len(multiHosts) != 2 {
+		t.Fatalf("ResolveHosts multi failed: hosts=%+v err=%v", multiHosts, err)
+	}
+	if multiHosts[0].Target.ProxyJump != "jump@bastion:2222" || multiHosts[1].Target.ProxyJump != "" {
+		t.Fatalf("unexpected multi host proxy_jump resolution: %+v", multiHosts)
+	}
+
+	topJumpDir := filepath.Join(dir, "deploy", "targets", "top-jump-with-hosts")
+	if err := os.MkdirAll(topJumpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	topJumpYAML := `proxy_jump: jump@bastion
+hosts:
+  - name: web-1
+    host: deploy@10.0.0.11
+    services: [web]
+`
+	if err := os.WriteFile(filepath.Join(topJumpDir, "laravel-deploy.yaml"), []byte(topJumpYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadWithTarget(cfgPath, "top-jump-with-hosts"); err == nil {
+		t.Fatal("expected error when top-level proxy_jump is set with hosts")
+	}
+
+	badDir := filepath.Join(dir, "deploy", "targets", "bad-jump")
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, "laravel-deploy.yaml"), []byte("host: deploy@10.0.0.11\nproxy_jump: jump@1.2.3.4 -o Foo=bar\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadWithTarget(cfgPath, "bad-jump"); err == nil {
+		t.Fatal("expected error for proxy_jump containing whitespace")
+	}
+}

@@ -27,10 +27,15 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 		if c.Target.SSHPort <= 0 || c.Target.SSHPort > 65535 {
 			return nil, fmt.Errorf("target ssh_port %d out of range", c.Target.SSHPort)
 		}
+		proxyJump := strings.TrimSpace(c.Target.ProxyJump)
+		if strings.ContainsAny(proxyJump, " \t\r\n") {
+			return nil, fmt.Errorf("target proxy_jump %q cannot contain whitespace", c.Target.ProxyJump)
+		}
 		if filterName != "" && filterName != "default" {
 			return nil, fmt.Errorf("host %q not found in single-host target", filterName)
 		}
 		targetCopy := c.Target
+		targetCopy.ProxyJump = proxyJump
 		if strings.TrimSpace(targetCopy.RemoteDir) == "" {
 			targetCopy.RemoteDir = "/var/www/" + c.App
 		}
@@ -50,6 +55,9 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 
 	if strings.TrimSpace(c.Target.Host) != "" {
 		return nil, errors.New("target host and hosts cannot be set at the same time")
+	}
+	if strings.TrimSpace(c.Target.ProxyJump) != "" {
+		return nil, errors.New("target proxy_jump cannot be set with hosts; configure proxy_jump on each host")
 	}
 
 	seenNames := make(map[string]struct{}, len(c.Target.Hosts))
@@ -79,6 +87,10 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 		sshPort := cmp.Or(h.SSHPort, c.Target.SSHPort, 22)
 		if sshPort <= 0 || sshPort > 65535 {
 			return nil, fmt.Errorf("host %q ssh_port %d out of range", h.Name, sshPort)
+		}
+		proxyJump := strings.TrimSpace(h.ProxyJump)
+		if strings.ContainsAny(proxyJump, " \t\r\n") {
+			return nil, fmt.Errorf("host %q proxy_jump %q cannot contain whitespace", h.Name, proxyJump)
 		}
 		remoteDir := cmp.Or(h.RemoteDir, c.Target.RemoteDir, "/var/www/"+c.App)
 		stateDir := cmp.Or(h.StateDir, c.Target.StateDir, "/var/lib/laravel-deploy/"+c.App)
@@ -111,6 +123,7 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 			Host:        h.Host,
 			SSHPort:     sshPort,
 			SSHKey:      cmp.Or(h.SSHKey, c.Target.SSHKey),
+			ProxyJump:   proxyJump,
 			RemoteDir:   remoteDir,
 			StateDir:    stateDir,
 			ServiceUser: cmp.Or(h.ServiceUser, c.Target.ServiceUser, c.App),

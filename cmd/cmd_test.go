@@ -137,11 +137,15 @@ hosts:
 	setupCfg := filepath.Join(setupDir, "laravel-deploy.yaml")
 	out.Reset()
 	errBuf.Reset()
-	if code := ExecuteArgs([]string{"setup", "-y", "-c", setupCfg, "--host", "deploy@10.9.9.9", "--arch", "arm64"}, &out, &errBuf); code != 0 {
+	if code := ExecuteArgs([]string{"setup", "-y", "-c", setupCfg, "--host", "deploy@10.9.9.9", "--proxy-jump", "jump@203.0.113.10", "--arch", "arm64"}, &out, &errBuf); code != 0 {
 		t.Fatalf("setup -y failed: code=%d err=%s", code, errBuf.String())
 	}
-	if _, err := os.Stat(filepath.Join(setupDir, "deploy", "targets", "prod", "laravel-deploy.yaml")); err != nil {
+	targetData, err := os.ReadFile(filepath.Join(setupDir, "deploy", "targets", "prod", "laravel-deploy.yaml"))
+	if err != nil {
 		t.Fatalf("setup missing target file: %v", err)
+	}
+	if !strings.Contains(string(targetData), "proxy_jump: jump@203.0.113.10") {
+		t.Fatalf("setup target file missing proxy_jump:\n%s", string(targetData))
 	}
 
 	for _, helpCmd := range [][]string{{"upgrade", "--help"}, {"doctor", "--help"}, {"env", "--help"}} {

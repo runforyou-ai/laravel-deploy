@@ -66,6 +66,8 @@ services:
 
 ```yaml
 host: deploy@10.0.0.11
+# 需要通过跳板机连接内网机器时可选配置（支持 user@host、user@host:port、SSH Config 别名及逗号分隔的多跳链路）
+proxy_jump: jump@203.0.113.10
 ```
 
 推送生产环境 `.env` 并体检本机工具链与目标 Ubuntu 服务器前提：
@@ -240,7 +242,7 @@ hosts:
     services: [queue-high, schedule]
 ```
 
-执行 `deploy` 时，`laravel-deploy` 严格按照 `hosts` 声明的顺序逐台滚动推进，并自动按节点分配的 `services` 裁剪发送到各机器的配置内容与 `rollout` 步骤。借助 `--host <name>` 参数可以对单个指定节点独立执行发布、状态查询或日志跟踪。
+执行 `deploy` 时，`laravel-deploy` 严格按照 `hosts` 声明的顺序逐台滚动推进，并自动按节点分配的 `services` 裁剪发送到各机器的配置内容与 `rollout` 步骤。借助 `--host <name>` 参数可以对单个指定节点独立执行发布、状态查询或日志跟踪。当内网节点需经由跳板机访问时，直接在对应节点下配置 `proxy_jump` 即可。
 
 ### 同一项目部署多套实例
 

@@ -268,6 +268,7 @@ type HostConfig struct {
 	Host        string                     `yaml:"host"`
 	SSHPort     int                        `yaml:"ssh_port,omitempty"`
 	SSHKey      string                     `yaml:"ssh_key,omitempty"`
+	ProxyJump   string                     `yaml:"proxy_jump,omitempty"`
 	RemoteDir   string                     `yaml:"remote_dir,omitempty"`
 	StateDir    string                     `yaml:"state_dir,omitempty"`
 	ServiceUser string                     `yaml:"service_user,omitempty"`
@@ -287,6 +288,7 @@ type TargetConfig struct {
 	Host        string                     `yaml:"host,omitempty"`
 	SSHPort     int                        `yaml:"ssh_port,omitempty"`
 	SSHKey      string                     `yaml:"ssh_key,omitempty"`
+	ProxyJump   string                     `yaml:"proxy_jump,omitempty"`
 	RemoteDir   string                     `yaml:"remote_dir,omitempty"`
 	StateDir    string                     `yaml:"state_dir,omitempty"`
 	ServiceUser string                     `yaml:"service_user,omitempty"`
@@ -458,6 +460,7 @@ func LoadWithTarget(rootPath, targetName string) (*Config, error) {
 	if target.DeployBin == "" {
 		target.DeployBin = "/usr/local/bin/laravel-deploy"
 	}
+	target.ProxyJump = strings.TrimSpace(target.ProxyJump)
 	if target.SSHKey != "" && !filepath.IsAbs(target.SSHKey) {
 		target.SSHKey = filepath.Join(target.Dir, target.SSHKey)
 	}
@@ -471,6 +474,7 @@ func LoadWithTarget(rootPath, targetName string) (*Config, error) {
 	}
 	for i := range target.Hosts {
 		h := &target.Hosts[i]
+		h.ProxyJump = strings.TrimSpace(h.ProxyJump)
 		if h.SSHKey != "" && !filepath.IsAbs(h.SSHKey) {
 			h.SSHKey = filepath.Join(target.Dir, h.SSHKey)
 		}
