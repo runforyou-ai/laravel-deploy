@@ -307,7 +307,6 @@ func writeResourceAndSandbox(b *strings.Builder, sharedDirs []string, svc config
 		fmt.Fprintf(b, "MemoryMax=%d\n", int64(svc.MemoryLimit))
 	}
 	if svc.CPUCores > 0 {
-		fmt.Fprintf(b, "CPUAccounting=yes\n")
 		fmt.Fprintf(b, "CPUQuota=%d%%\n", max(1, int(math.Round(svc.CPUCores*100))))
 	}
 	if svc.Nice != 0 {

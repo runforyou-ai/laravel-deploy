@@ -185,7 +185,7 @@ func buildInitUsersAndDirsCmd(cfg *config.Config) string {
 		),
 		fmt.Sprintf("sudo chown %s:%s %s && sudo chmod 0755 %s",
 			ShellQuote(ctlUser), ShellQuote(appUser), ShellQuote(appDir), ShellQuote(appDir)),
-		fmt.Sprintf("sudo chown %s:%s %s %s %s %s && sudo chmod 0750 %s %s %s %s",
+		fmt.Sprintf("sudo chown %s:%s %s %s %s %s && sudo chmod 2750 %s %s %s %s",
 			ShellQuote(ctlUser), ShellQuote(appUser),
 			ShellQuote(stateDir),
 			ShellQuote(path.Join(stateDir, "releases")),

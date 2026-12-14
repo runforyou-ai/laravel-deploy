@@ -135,6 +135,7 @@ func TestInitInstallsDualUsersSandboxedUnitsAndNoTmp(t *testing.T) {
 	for _, want := range []string{
 		"'demo-app-ctl'",
 		"usermod -aG 'demo-app-ctl'",
+		"chmod 2750",
 		"/etc/systemd/system/demo-app.service",
 		"/etc/systemd/system/demo-app-web-web@.service",
 		"/etc/systemd/system/demo-app-schedule-schedule.timer",

@@ -213,22 +213,18 @@ func (d *Daemon) Run(ctx context.Context) error {
 }
 
 func (d *Daemon) ensureDirs() error {
-	dirs := []struct {
-		path string
-		perm os.FileMode
-	}{
-		{filepath.Join(d.spec.StateDir, "releases"), 0o750},
-		{filepath.Join(d.spec.StateDir, "links"), 0o750},
-		{filepath.Join(d.spec.StateDir, "specs"), 0o750},
-		{filepath.Join(d.spec.StateDir, "env"), 0o700},
+	for _, sub := range []string{"releases", "links", "specs"} {
+		p := filepath.Join(d.spec.StateDir, sub)
+		if err := os.MkdirAll(p, 0o750); err != nil {
+			return fmt.Errorf("create dir %s: %w", p, err)
+		}
 	}
-	for _, item := range dirs {
-		if err := os.MkdirAll(item.path, item.perm); err != nil {
-			return fmt.Errorf("create dir %s: %w", item.path, err)
-		}
-		if err := os.Chmod(item.path, item.perm); err != nil {
-			return fmt.Errorf("chmod dir %s: %w", item.path, err)
-		}
+	envDir := filepath.Join(d.spec.StateDir, "env")
+	if err := os.MkdirAll(envDir, 0o700); err != nil {
+		return fmt.Errorf("create dir %s: %w", envDir, err)
+	}
+	if err := os.Chmod(envDir, 0o700); err != nil {
+		return fmt.Errorf("chmod dir %s: %w", envDir, err)
 	}
 	return nil
 }
