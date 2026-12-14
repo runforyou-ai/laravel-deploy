@@ -14,55 +14,35 @@ import (
 	"github.com/runforyou-ai/laravel-deploy/internal/config"
 )
 
-// Runner 抽象 SSH 远程命令与 SCP 文件上传操作。
+// Runner 抽象带 stdin 流式输入的 SSH 远程命令执行能力（不依赖 scp 或 /tmp 中转）。
 type Runner interface {
-	RunSSH(ctx context.Context, target config.TargetConfig, command string, stdout, stderr io.Writer) error
-	Upload(ctx context.Context, target config.TargetConfig, localPath, remotePath string) error
+	RunSSH(ctx context.Context, target config.TargetConfig, command string, stdin io.Reader, stdout, stderr io.Writer) error
 }
 
-// ExecRunner 使用本机 ssh 与 scp 可执行文件实现 Runner。
+// ExecRunner 使用本机 ssh 可执行文件实现 Runner。
 type ExecRunner struct{}
 
-// RunSSH 通过 ssh 在目标主机上执行命令并透传输出。
-func (ExecRunner) RunSSH(ctx context.Context, target config.TargetConfig, command string, stdout, stderr io.Writer) error {
-	args := buildSSHArgs(target, false)
+// RunSSH 通过 ssh 在目标主机执行命令并透传 stdin/stdout/stderr。
+func (ExecRunner) RunSSH(ctx context.Context, target config.TargetConfig, command string, stdin io.Reader, stdout, stderr io.Writer) error {
+	args := buildSSHArgs(target)
 	args = append(args, target.Host, command)
 	slog.Debug("remote: executing ssh", "host", target.Host, "proxy_jump", target.ProxyJump)
 
 	cmd := exec.CommandContext(ctx, "ssh", args...)
-	cmd.Stdin = os.Stdin
+	if stdin != nil {
+		cmd.Stdin = stdin
+	} else {
+		cmd.Stdin = os.Stdin
+	}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	return cmd.Run()
 }
 
-// Upload 通过 scp 将本地文件上传至目标主机。
-func (ExecRunner) Upload(ctx context.Context, target config.TargetConfig, localPath, remotePath string) error {
-	args := buildSSHArgs(target, true)
-	args = append(args, localPath, fmt.Sprintf("%s:%s", target.Host, remotePath))
-	slog.Debug("remote: uploading via scp", "host", target.Host, "proxy_jump", target.ProxyJump, "remote_path", remotePath)
-
-	var stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, "scp", args...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("scp %s -> %s: %w (%s)", localPath, remotePath, err, strings.TrimSpace(stderr.String()))
-	}
-	return nil
-}
-
-func buildSSHArgs(target config.TargetConfig, isSCP bool) []string {
+func buildSSHArgs(target config.TargetConfig) []string {
 	var args []string
 	if target.SSHPort != 0 && target.SSHPort != 22 {
-		if isSCP {
-			args = append(args, "-P", strconv.Itoa(target.SSHPort))
-		} else {
-			args = append(args, "-p", strconv.Itoa(target.SSHPort))
-		}
-	}
-	if isSCP {
-		args = append(args, "-q")
+		args = append(args, "-p", strconv.Itoa(target.SSHPort))
 	}
 	if target.SSHKey != "" {
 		args = append(args, "-i", target.SSHKey)
@@ -88,9 +68,9 @@ func ShellJoin(parts []string) string {
 	return strings.Join(quoted, " ")
 }
 
-func runSSHChecked(ctx context.Context, r Runner, target config.TargetConfig, cmd string) error {
+func runSSHChecked(ctx context.Context, r Runner, target config.TargetConfig, cmd string, stdin io.Reader) error {
 	var stderr bytes.Buffer
-	err := r.RunSSH(ctx, target, cmd, os.Stdout, &stderr)
+	err := r.RunSSH(ctx, target, cmd, stdin, os.Stdout, &stderr)
 	if err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
@@ -99,4 +79,17 @@ func runSSHChecked(ctx context.Context, r Runner, target config.TargetConfig, cm
 		return err
 	}
 	return nil
+}
+
+func runSSHCapture(ctx context.Context, r Runner, target config.TargetConfig, cmd string, stdin io.Reader) (string, error) {
+	var stdout, stderr bytes.Buffer
+	err := r.RunSSH(ctx, target, cmd, stdin, &stdout, &stderr)
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return stdout.String(), fmt.Errorf("%w: %s", err, msg)
+		}
+		return stdout.String(), err
+	}
+	return stdout.String(), nil
 }

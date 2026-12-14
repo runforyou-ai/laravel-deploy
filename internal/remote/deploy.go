@@ -10,23 +10,26 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/runforyou-ai/laravel-deploy/internal/build"
 	"github.com/runforyou-ai/laravel-deploy/internal/config"
 	"github.com/runforyou-ai/laravel-deploy/internal/daemon"
-	"github.com/runforyou-ai/laravel-deploy/internal/project"
 	"github.com/runforyou-ai/laravel-deploy/internal/release"
+	"github.com/runforyou-ai/laravel-deploy/internal/systemd"
 )
 
-// StepReporter 接收部署与初始化流程的步骤进度回调。
+// StepReporter 接收远程部署与初始化流程的步骤进度回调。
 type StepReporter interface {
 	Step(label string, fn func() error) error
 	Info(msg string)
 }
 
-// Deployer 基于 SSH 与 systemd 编排单机/多机初始化、滚动发布与运维操作。
+// Deployer 编排一次性特权初始化与日常免 sudo 流式零停机发布。
 type Deployer struct {
 	Runner         Runner
 	BinaryResolver func(ctx context.Context, goarch string) (localPath string, cleanup func(), err error)
@@ -54,23 +57,23 @@ func (d *Deployer) info(msg string) {
 	}
 }
 
-// InitOptions 定义远程主机初始化选项。
+// InitOptions 定义远程节点一次性特权初始化选项。
 type InitOptions struct {
 	HostFilter    string
 	DeployBinPath string
 	UpgradeDeploy bool
 }
 
-// DeployOptions 定义远程一键发布选项。
+// DeployOptions 定义远程零停机流式发布选项。
 type DeployOptions struct {
 	HostFilter  string
-	PackagePath string
-	GitRef      string
+	ArchivePath string
+	ReleaseID   string
 	SkipBuild   bool
 	GitHash     string
 }
 
-// HostStatus 记录单个远程节点的运行状态快照。
+// HostStatus 记录单个节点的控制面运行状态快照。
 type HostStatus struct {
 	Name    string                `json:"name"`
 	Host    string                `json:"host"`
@@ -78,10 +81,10 @@ type HostStatus struct {
 	Status  daemon.StatusResponse `json:"status"`
 }
 
-// Init 初始化单机或全部多机节点目录、创建系统运行用户、安装二进制、同步裁剪后的配置并启用 systemd unit。
+// Init 在全部或指定节点上执行一次性特权初始化（创建双用户、最小权限目录、静态沙箱 systemd unit 与 polkit 规则）。
 func (d *Deployer) Init(ctx context.Context, cfg *config.Config, opts InitOptions) error {
 	return forEachHost(cfg, opts.HostFilter, "init", func(hostCfg *config.Config, h config.ResolvedHost) error {
-		slog.Info("remote: initializing host", "name", h.Name, "host", h.Target.Host, "primary", h.Primary, "services", h.Services)
+		slog.Info("remote: initializing host", "name", h.Name, "host", h.Target.Host, "proxy_jump", h.Target.ProxyJump)
 		return d.step(fmt.Sprintf("初始化节点 %s (%s)", h.Name, h.Target.Host), func() error {
 			return d.initSingleHost(ctx, hostCfg, opts)
 		})
@@ -90,42 +93,123 @@ func (d *Deployer) Init(ctx context.Context, cfg *config.Config, opts InitOption
 
 func (d *Deployer) initSingleHost(ctx context.Context, cfg *config.Config, opts InitOptions) error {
 	target := cfg.Target
-	if err := runSSHChecked(ctx, d.Runner, target, ensureRemoteUserAndDirsCmd(target, remoteStateDir(cfg))); err != nil {
-		return fmt.Errorf("prepare remote user and dirs: %w", err)
+	if err := runSSHChecked(ctx, d.Runner, target, buildInitUsersAndDirsCmd(cfg), nil); err != nil {
+		return fmt.Errorf("prepare users and directories: %w", err)
 	}
 
 	if err := d.ensureRemoteBinary(ctx, cfg, opts); err != nil {
 		return err
 	}
 
-	if _, err := d.syncRemoteConfigs(ctx, cfg); err != nil {
+	bundle, err := systemd.RenderAll(cfg, systemd.UnitOptions{
+		DeployBin:   target.DeployBin,
+		AppDir:      target.RemoteDir,
+		StateDir:    remoteStateDir(cfg),
+		ServiceUser: target.ServiceUser,
+	})
+	if err != nil {
 		return err
 	}
-	if err := d.installRemoteUnit(ctx, cfg); err != nil {
-		return fmt.Errorf("install systemd unit: %w", err)
+
+	unitNames := make([]string, 0, len(bundle.Units))
+	for name := range bundle.Units {
+		unitNames = append(unitNames, name)
+	}
+	sort.Strings(unitNames)
+
+	for _, name := range unitNames {
+		dest := "/etc/systemd/system/" + name
+		if err := d.installRootFile(ctx, target, dest, 0o644, "root:root", strings.NewReader(bundle.Units[name])); err != nil {
+			return fmt.Errorf("install systemd unit %s: %w", dest, err)
+		}
+	}
+
+	polkitInstall := fmt.Sprintf(
+		"sudo sh -eu -c 'dir=$(dirname \"$1\") && mkdir -p \"$dir\" && tmp=$(mktemp \"$dir/.laravel-deploy.XXXXXX\") && cat > \"$tmp\" && if getent group polkitd >/dev/null 2>&1; then chown root:polkitd \"$tmp\" && chmod 0640 \"$tmp\"; else chown root:root \"$tmp\" && chmod 0644 \"$tmp\"; fi && mv -f \"$tmp\" \"$1\"' _ %s",
+		ShellQuote(bundle.PolkitFile),
+	)
+	if err := runSSHChecked(ctx, d.Runner, target, polkitInstall, strings.NewReader(bundle.PolkitRule)); err != nil {
+		return fmt.Errorf("install polkit rule %s: %w", bundle.PolkitFile, err)
+	}
+
+	var enableCmds []string
+	enableCmds = append(enableCmds, "sudo systemctl daemon-reload")
+	for _, u := range bundle.EnableList {
+		enableCmds = append(enableCmds, fmt.Sprintf("sudo systemctl enable %s", ShellQuote(u)))
+		if strings.HasSuffix(u, ".timer") {
+			enableCmds = append(enableCmds, fmt.Sprintf("sudo systemctl restart %s", ShellQuote(u)))
+		}
+	}
+	enableCmds = append(enableCmds, fmt.Sprintf("sudo systemctl restart %s", ShellQuote(systemd.DaemonUnitName(cfg.App))))
+	if err := runSSHChecked(ctx, d.Runner, target, strings.Join(enableCmds, " && "), nil); err != nil {
+		return fmt.Errorf("enable and start systemd units: %w", err)
+	}
+
+	if err := d.waitControlSocketReady(ctx, cfg, 15*time.Second); err != nil {
+		return err
+	}
+
+	if target.EnvFile != "" {
+		if err := d.pushEnvSingleHost(ctx, cfg, target.EnvFile); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func ensureRemoteUserAndDirsCmd(target config.TargetConfig, stateDir string) string {
-	remoteDir := target.RemoteDir
-	var cmds []string
-	if target.ServiceUser != "" {
-		createUser := fmt.Sprintf("sudo useradd --system --user-group --no-create-home --home-dir %s --shell /usr/sbin/nologin %s",
-			ShellQuote(remoteDir), ShellQuote(target.ServiceUser))
-		cmds = append(cmds, fmt.Sprintf("(id -u %s >/dev/null 2>&1 || %s)", ShellQuote(target.ServiceUser), createUser))
+func buildInitUsersAndDirsCmd(cfg *config.Config) string {
+	target := cfg.Target
+	appUser := cmp.Or(target.ServiceUser, cfg.App)
+	ctlUser := config.ControlUser(appUser)
+	appDir := filepath.ToSlash(cmp.Or(target.RemoteDir, "/var/www/"+cfg.App))
+	stateDir := remoteStateDir(cfg)
+
+	createAppUser := fmt.Sprintf("sudo useradd --system --user-group --no-create-home --home-dir %s --shell /usr/sbin/nologin %s",
+		ShellQuote(appDir), ShellQuote(appUser))
+	createCtlUser := fmt.Sprintf("sudo useradd --system --user-group --no-create-home --home-dir %s --shell /usr/sbin/nologin %s",
+		ShellQuote(stateDir), ShellQuote(ctlUser))
+
+	cmds := []string{
+		fmt.Sprintf("(id -u %s >/dev/null 2>&1 || %s)", ShellQuote(appUser), createAppUser),
+		fmt.Sprintf("(id -u %s >/dev/null 2>&1 || %s)", ShellQuote(ctlUser), createCtlUser),
+		// 将部署账号加入控制面组与日志组，日常 deploy/status/logs/exec/env 全程无需 sudo。
+		fmt.Sprintf("sudo usermod -aG %s \"$(id -un)\"", ShellQuote(ctlUser)),
+		fmt.Sprintf("(getent group systemd-journal >/dev/null 2>&1 && sudo usermod -aG systemd-journal \"$(id -un)\" && sudo usermod -aG systemd-journal %s || true)", ShellQuote(ctlUser)),
+		fmt.Sprintf("sudo mkdir -p %s %s %s %s %s %s",
+			ShellQuote(appDir),
+			ShellQuote(stateDir),
+			ShellQuote(path.Join(stateDir, "releases")),
+			ShellQuote(path.Join(stateDir, "links")),
+			ShellQuote(path.Join(stateDir, "specs")),
+			ShellQuote(path.Join(stateDir, "env")),
+		),
+		fmt.Sprintf("sudo chown %s:%s %s && sudo chmod 0755 %s",
+			ShellQuote(ctlUser), ShellQuote(appUser), ShellQuote(appDir), ShellQuote(appDir)),
+		fmt.Sprintf("sudo chown %s:%s %s %s %s %s && sudo chmod 0750 %s %s %s %s",
+			ShellQuote(ctlUser), ShellQuote(appUser),
+			ShellQuote(stateDir),
+			ShellQuote(path.Join(stateDir, "releases")),
+			ShellQuote(path.Join(stateDir, "links")),
+			ShellQuote(path.Join(stateDir, "specs")),
+			ShellQuote(stateDir),
+			ShellQuote(path.Join(stateDir, "releases")),
+			ShellQuote(path.Join(stateDir, "links")),
+			ShellQuote(path.Join(stateDir, "specs")),
+		),
+		// env 目录仅控制面用户与 root 可访问，业务用户与沙箱完全隔离。
+		fmt.Sprintf("sudo chown %s:%s %s && sudo chmod 0700 %s",
+			ShellQuote(ctlUser), ShellQuote(ctlUser),
+			ShellQuote(path.Join(stateDir, "env")),
+			ShellQuote(path.Join(stateDir, "env")),
+		),
 	}
 
-	dirs := []string{ShellQuote(remoteDir)}
-	if stateDir != "" {
-		dirs = append(dirs, ShellQuote(stateDir))
-	}
-	cmds = append(cmds, fmt.Sprintf("sudo mkdir -p %s", strings.Join(dirs, " ")))
-
-	if target.ServiceUser != "" {
-		for _, dir := range dirs {
-			cmds = append(cmds, fmt.Sprintf("sudo chown -R %s:%s %s", ShellQuote(target.ServiceUser), ShellQuote(target.ServiceUser), dir))
-		}
+	for _, rel := range cfg.SharedDirs {
+		sharedPath := path.Join(appDir, filepath.ToSlash(rel))
+		cmds = append(cmds,
+			fmt.Sprintf("sudo mkdir -p %s && sudo chown -R %s:%s %s && sudo chmod 0750 %s",
+				ShellQuote(sharedPath), ShellQuote(appUser), ShellQuote(appUser), ShellQuote(sharedPath), ShellQuote(sharedPath)),
+		)
 	}
 	return strings.Join(cmds, " && ")
 }
@@ -133,21 +217,21 @@ func ensureRemoteUserAndDirsCmd(target config.TargetConfig, stateDir string) str
 func (d *Deployer) ensureRemoteBinary(ctx context.Context, cfg *config.Config, opts InitOptions) error {
 	target := cfg.Target
 	if opts.DeployBinPath != "" {
-		if err := d.installRemoteBinary(ctx, target, opts.DeployBinPath, target.DeployBin, opts.UpgradeDeploy, "deploy-"+cfg.App); err != nil {
-			return fmt.Errorf("install laravel-deploy binary: %w", err)
-		}
-		return nil
+		return d.installRemoteBinaryFromPath(ctx, target, opts.DeployBinPath, opts.UpgradeDeploy)
 	}
 	if d.BinaryResolver == nil {
 		return nil
 	}
-	needInstall := opts.UpgradeDeploy || !d.hasRemoteExecutable(ctx, target, target.DeployBin)
-	if !needInstall {
+	if !opts.UpgradeDeploy && d.Runner.RunSSH(ctx, target, fmt.Sprintf("test -x %s", ShellQuote(target.DeployBin)), nil, io.Discard, io.Discard) == nil {
 		return nil
 	}
-	arch, err := d.detectRemoteArch(ctx, target)
+	rawArch, err := runSSHCapture(ctx, d.Runner, target, "uname -m", nil)
 	if err != nil {
 		return fmt.Errorf("detect remote arch: %w", err)
+	}
+	arch, err := release.NormalizeArch(rawArch)
+	if err != nil {
+		return err
 	}
 	localBin, cleanup, err := d.BinaryResolver(ctx, arch)
 	if err != nil {
@@ -156,181 +240,135 @@ func (d *Deployer) ensureRemoteBinary(ctx context.Context, cfg *config.Config, o
 	if cleanup != nil {
 		defer cleanup()
 	}
-	if err := d.installRemoteBinary(ctx, target, localBin, target.DeployBin, opts.UpgradeDeploy, "deploy-"+cfg.App); err != nil {
-		return fmt.Errorf("install laravel-deploy binary: %w", err)
+	return d.installRemoteBinaryFromPath(ctx, target, localBin, true)
+}
+
+func (d *Deployer) installRemoteBinaryFromPath(ctx context.Context, target config.TargetConfig, localPath string, force bool) error {
+	if !force && d.Runner.RunSSH(ctx, target, fmt.Sprintf("test -x %s", ShellQuote(target.DeployBin)), nil, io.Discard, io.Discard) == nil {
+		return nil
 	}
-	return nil
-}
-
-func (d *Deployer) hasRemoteExecutable(ctx context.Context, target config.TargetConfig, path string) bool {
-	return d.Runner.RunSSH(ctx, target, fmt.Sprintf("test -x %s", ShellQuote(path)), io.Discard, io.Discard) == nil
-}
-
-func (d *Deployer) detectRemoteArch(ctx context.Context, target config.TargetConfig) (string, error) {
-	var stdout, stderr bytes.Buffer
-	if err := d.Runner.RunSSH(ctx, target, "uname -m", &stdout, &stderr); err != nil {
-		return "", fmt.Errorf("uname -m: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	f, err := os.Open(localPath)
+	if err != nil {
+		return fmt.Errorf("open binary %s: %w", localPath, err)
 	}
-	return release.NormalizeArch(stdout.String())
+	defer f.Close()
+	return d.installRootFile(ctx, target, target.DeployBin, 0o755, "root:root", f)
 }
 
-func (d *Deployer) isHostInitialized(ctx context.Context, cfg *config.Config) bool {
-	target := cfg.Target
-	stateDir := remoteStateDir(cfg)
-	unitDest := fmt.Sprintf("/etc/systemd/system/%s.service", cfg.App)
-	checkCmd := fmt.Sprintf("test -x %s && test -f %s && test -d %s",
-		ShellQuote(target.DeployBin), ShellQuote(unitDest), ShellQuote(stateDir))
-	return d.Runner.RunSSH(ctx, target, checkCmd, io.Discard, io.Discard) == nil
+// installRootFile 通过 SSH stdin 管道直接在目标目录创建临时文件并原子替换，不经过全局 /tmp。
+func (d *Deployer) installRootFile(ctx context.Context, target config.TargetConfig, dest string, mode os.FileMode, owner string, content io.Reader) error {
+	cmd := fmt.Sprintf(
+		"sudo sh -eu -c 'dir=$(dirname \"$1\") && mkdir -p \"$dir\" && tmp=$(mktemp \"$dir/.laravel-deploy.XXXXXX\") && cat > \"$tmp\" && chown %s \"$tmp\" && chmod %04o \"$tmp\" && mv -f \"$tmp\" \"$1\"' _ %s",
+		ShellQuote(owner), mode, ShellQuote(dest),
+	)
+	return runSSHChecked(ctx, d.Runner, target, cmd, content)
 }
 
-// Deploy 严格按 hosts 声明顺序逐台滚动发布；source=package 时本机仅构建打包一次。
-func (d *Deployer) Deploy(ctx context.Context, cfg *config.Config, opts DeployOptions) (project.PackageMeta, error) {
-	var meta project.PackageMeta
-	pkgPath := opts.PackagePath
-	if cfg.Source == config.SourcePackage {
-		if pkgPath != "" {
-			var err error
-			meta, err = project.ReadMeta(pkgPath)
-			if err != nil {
-				return project.PackageMeta{}, err
-			}
-		} else {
-			if err := d.step("本地构建并打包应用产物", func() error {
-				var err error
-				meta, pkgPath, err = project.BuildAndPack(ctx, cfg, project.BuildPackOptions{
-					GitHash:   opts.GitHash,
-					SkipBuild: opts.SkipBuild,
-				})
-				return err
-			}); err != nil {
-				return project.PackageMeta{}, err
-			}
+func (d *Deployer) isControlSocketReady(ctx context.Context, cfg *config.Config) bool {
+	sock := config.SocketPath(cfg.App)
+	cmd := fmt.Sprintf("test -S %s && test -r %s && test -w %s", ShellQuote(sock), ShellQuote(sock), ShellQuote(sock))
+	return d.Runner.RunSSH(ctx, cfg.Target, cmd, nil, io.Discard, io.Discard) == nil
+}
+
+func (d *Deployer) waitControlSocketReady(ctx context.Context, cfg *config.Config, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if d.isControlSocketReady(ctx, cfg) {
+			return nil
 		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return fmt.Errorf("control socket %s not ready after %s (check systemd service %s)", config.SocketPath(cfg.App), timeout, systemd.DaemonUnitName(cfg.App))
+}
+
+// Deploy 按 hosts 声明顺序执行免 sudo 流式零停机发布，本机仅交叉编译打包一次。
+func (d *Deployer) Deploy(ctx context.Context, cfg *config.Config, opts DeployOptions) (build.Artifact, error) {
+	var art build.Artifact
+	var ownArchive bool
+
+	if opts.ArchivePath != "" {
+		info, err := os.Stat(opts.ArchivePath)
+		if err != nil {
+			return build.Artifact{}, fmt.Errorf("stat archive %s: %w", opts.ArchivePath, err)
+		}
+		relID := strings.TrimSpace(opts.ReleaseID)
+		if relID == "" {
+			relID = fmt.Sprintf("manual-%s", time.Now().UTC().Format("20060102150405"))
+		}
+		art = build.Artifact{ReleaseID: relID, ArchivePath: opts.ArchivePath, Size: info.Size()}
+	} else {
+		if err := d.step("本地交叉编译并打包应用产物", func() error {
+			var err error
+			art, err = build.BuildArchive(ctx, cfg, build.Options{
+				GitHash:   opts.GitHash,
+				SkipBuild: opts.SkipBuild,
+			})
+			return err
+		}); err != nil {
+			return build.Artifact{}, err
+		}
+		ownArchive = true
+	}
+	if ownArchive {
+		defer art.Cleanup()
 	}
 
 	err := forEachHost(cfg, opts.HostFilter, "deploy", func(hostCfg *config.Config, h config.ResolvedHost) error {
-		slog.Info("remote: rolling out host", "name", h.Name, "host", h.Target.Host, "primary", h.Primary, "services", h.Services)
+		slog.Info("remote: deploying host", "name", h.Name, "host", h.Target.Host, "release_id", art.ReleaseID, "primary", h.Primary)
 		d.info(fmt.Sprintf("开始发布节点 %s (%s)", h.Name, h.Target.Host))
-		hostMeta, err := d.deploySingleHost(ctx, hostCfg, pkgPath, meta, opts.GitRef)
-		if err != nil {
-			return err
-		}
-		if meta.ReleaseID == "" && hostMeta.ReleaseID != "" {
-			meta = hostMeta
-		}
-		return nil
-	})
-	if err != nil {
-		return project.PackageMeta{}, err
-	}
-	return meta, nil
-}
 
-func (d *Deployer) deploySingleHost(ctx context.Context, cfg *config.Config, pkgPath string, pkgMeta project.PackageMeta, gitRef string) (project.PackageMeta, error) {
-	target := cfg.Target
-
-	if !d.isHostInitialized(ctx, cfg) {
-		if err := d.step("检测到节点尚未初始化，自动执行初始化", func() error {
-			return d.initSingleHost(ctx, cfg, InitOptions{})
-		}); err != nil {
-			return project.PackageMeta{}, err
-		}
-	}
-
-	if cfg.Source == config.SourceGit {
-		if err := d.step("同步远端配置并确保守护进程运行", func() error {
-			if _, err := d.syncRemoteConfigs(ctx, cfg); err != nil {
+		if !d.isControlSocketReady(ctx, hostCfg) {
+			if err := d.step("检测到节点尚未初始化，自动执行一次性初始化", func() error {
+				return d.initSingleHost(ctx, hostCfg, InitOptions{})
+			}); err != nil {
 				return err
 			}
-			return d.ensureRemoteDaemonRunning(ctx, cfg)
-		}); err != nil {
-			return project.PackageMeta{}, err
+		} else if hostCfg.Target.EnvFile != "" {
+			if err := d.step("通过控制面同步生产环境变量", func() error {
+				return d.pushEnvSingleHost(ctx, hostCfg, hostCfg.Target.EnvFile)
+			}); err != nil {
+				return err
+			}
 		}
-		if err := d.step("远端拉取代码构建并零停机切换", func() error {
-			return d.reloadSingleHost(ctx, cfg, "", gitRef)
-		}); err != nil {
-			return project.PackageMeta{}, err
-		}
-		st, err := d.statusSingleHost(ctx, cfg)
-		if err != nil {
-			return project.PackageMeta{}, err
-		}
-		return project.PackageMeta{
-			App:       cfg.App,
-			Source:    config.SourceGit,
-			ReleaseID: st.CurrentReleaseID,
-		}, nil
-	}
 
-	if err := d.step(fmt.Sprintf("上传版本包 %s 与配置", pkgMeta.ReleaseID), func() error {
-		if _, err := d.syncRemoteConfigs(ctx, cfg); err != nil {
-			return err
-		}
-		remotePkg := remotePackagePath(cfg)
-		slog.Info("remote: uploading package", "release_id", pkgMeta.ReleaseID, "host", target.Host, "remote", remotePkg)
-		if err := d.uploadAndPromoteFile(ctx, target, pkgPath, remotePkg, 0o644, cfg.App+"-pkg"); err != nil {
-			return fmt.Errorf("promote remote package: %w", err)
-		}
-		return nil
-	}); err != nil {
-		return project.PackageMeta{}, err
-	}
+		return d.step(fmt.Sprintf("流式推送版本 %s 并零停机热切换", art.ReleaseID), func() error {
+			f, err := os.Open(art.ArchivePath)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
 
-	if d.isRemoteServiceActive(ctx, target, cfg.App) {
-		if err := d.step("零停机热切换服务", func() error {
-			return d.reloadSingleHost(ctx, cfg, "", "")
-		}); err != nil {
-			return project.PackageMeta{}, err
-		}
-		return pkgMeta, nil
-	}
-
-	if err := d.step("启动 systemd 守护进程并等待就绪", func() error {
-		if err := d.startRemoteService(ctx, target, cfg.App); err != nil {
-			return fmt.Errorf("start systemd service: %w", err)
-		}
-		return d.waitRemoteRelease(ctx, cfg, pkgMeta.ReleaseID, 30*time.Second)
-	}); err != nil {
-		return project.PackageMeta{}, err
-	}
-	return pkgMeta, nil
-}
-
-// RemoteReloadHosts 在全部或指定目标主机触发零停机热重载。
-func (d *Deployer) RemoteReloadHosts(ctx context.Context, cfg *config.Config, hostFilter, pkgPath, gitRef string) error {
-	return forEachHost(cfg, hostFilter, "reload", func(hostCfg *config.Config, h config.ResolvedHost) error {
-		slog.Info("remote: reloading host", "name", h.Name, "host", h.Target.Host)
-		return d.reloadSingleHost(ctx, hostCfg, pkgPath, gitRef)
+			cmd := fmt.Sprintf("%s ctl deploy --app %s --release %s --migrate=%t",
+				ShellQuote(hostCfg.Target.DeployBin),
+				ShellQuote(hostCfg.App),
+				ShellQuote(art.ReleaseID),
+				hostCfg.Migrate,
+			)
+			return runSSHChecked(ctx, d.Runner, hostCfg.Target, cmd, f)
+		})
 	})
-}
-
-func (d *Deployer) reloadSingleHost(ctx context.Context, cfg *config.Config, pkgPath, gitRef string) error {
-	target := cfg.Target
-	cmd := strings.TrimSpace(fmt.Sprintf("%s %s reload -c %s", serviceExecPrefix(target), ShellQuote(target.DeployBin), ShellQuote(remoteConfigPath(cfg))))
-	if pkgPath != "" {
-		cmd += " --package " + ShellQuote(pkgPath)
+	if err != nil {
+		return build.Artifact{}, err
 	}
-	if gitRef != "" {
-		cmd += " --ref " + ShellQuote(gitRef)
-	}
-	return d.Runner.RunSSH(ctx, target, cmd, os.Stdout, os.Stderr)
+	return art, nil
 }
 
-// RemoteRestartHosts 按声明顺序重启全部或指定目标主机上的 systemd 服务。
-func (d *Deployer) RemoteRestartHosts(ctx context.Context, cfg *config.Config, hostFilter string) error {
-	return forEachHost(cfg, hostFilter, "restart", func(_ *config.Config, h config.ResolvedHost) error {
-		slog.Info("remote: restarting systemd service on host", "name", h.Name, "host", h.Target.Host)
-		return d.restartRemoteService(ctx, h.Target, cfg.App)
-	})
-}
-
-// RemoteStatusHosts 查询全部或指定目标主机的运行状态。
+// RemoteStatusHosts 通过控制面 Unix Socket 免 sudo 查询全部或指定节点状态。
 func (d *Deployer) RemoteStatusHosts(ctx context.Context, cfg *config.Config, hostFilter string) ([]HostStatus, error) {
 	var results []HostStatus
 	err := forEachHost(cfg, hostFilter, "status", func(hostCfg *config.Config, h config.ResolvedHost) error {
-		st, err := d.statusSingleHost(ctx, hostCfg)
+		cmd := fmt.Sprintf("%s ctl status --app %s", ShellQuote(hostCfg.Target.DeployBin), ShellQuote(hostCfg.App))
+		out, err := runSSHCapture(ctx, d.Runner, hostCfg.Target, cmd, nil)
 		if err != nil {
-			return err
+			return fmt.Errorf("remote status failed: %w", err)
+		}
+		var st daemon.StatusResponse
+		if err := json.Unmarshal([]byte(out), &st); err != nil {
+			return fmt.Errorf("parse remote status json: %w", err)
 		}
 		results = append(results, HostStatus{
 			Name:    h.Name,
@@ -344,6 +382,93 @@ func (d *Deployer) RemoteStatusHosts(ctx context.Context, cfg *config.Config, ho
 		return nil, err
 	}
 	return results, nil
+}
+
+// RemoteExec 通过控制面免 sudo 在无 Shell 沙箱内执行当前版本应用命令。
+func (d *Deployer) RemoteExec(ctx context.Context, cfg *config.Config, hostFilter string, args []string) error {
+	hostCfg, chosen, err := pickTargetHost(cfg, hostFilter)
+	if err != nil {
+		return err
+	}
+	slog.Info("remote: executing sandboxed app command", "name", chosen.Name, "host", chosen.Target.Host, "args", args)
+	cmd := fmt.Sprintf("%s ctl exec --app %s -- %s",
+		ShellQuote(hostCfg.Target.DeployBin),
+		ShellQuote(hostCfg.App),
+		ShellJoin(args),
+	)
+	return runSSHChecked(ctx, d.Runner, hostCfg.Target, cmd, nil)
+}
+
+// RemoteLogs 直接通过 journalctl 查看应用控制面与全部业务沙箱 unit 日志（免 sudo）。
+func (d *Deployer) RemoteLogs(ctx context.Context, cfg *config.Config, hostFilter string, follow bool, lines int) error {
+	hostCfg, chosen, err := pickTargetHost(cfg, hostFilter)
+	if err != nil {
+		return err
+	}
+	if lines <= 0 {
+		lines = 100
+	}
+	slog.Info("remote: streaming journald logs", "name", chosen.Name, "host", chosen.Target.Host)
+	cmd := fmt.Sprintf("journalctl -u %s -u %s -n %d --no-pager",
+		ShellQuote(systemd.DaemonUnitName(hostCfg.App)),
+		ShellQuote(hostCfg.App+"-*.service"),
+		lines,
+	)
+	if follow {
+		cmd += " -f"
+	}
+	return d.Runner.RunSSH(ctx, hostCfg.Target, cmd, nil, os.Stdout, os.Stderr)
+}
+
+// PushEnv 通过控制面 Unix Socket 免 sudo 推送生产 .env 文件。
+func (d *Deployer) PushEnv(ctx context.Context, cfg *config.Config, hostFilter, localPath string) error {
+	return forEachHost(cfg, hostFilter, "env push", func(hostCfg *config.Config, h config.ResolvedHost) error {
+		srcPath := resolveLocalEnvSource(hostCfg, localPath)
+		if srcPath == "" {
+			return errors.New("未找到本地环境变量文件，请通过 --file 指定或在目标目录创建 .env")
+		}
+		return d.step(fmt.Sprintf("推送环境变量到节点 %s (%s)", h.Name, srcPath), func() error {
+			return d.pushEnvSingleHost(ctx, hostCfg, srcPath)
+		})
+	})
+}
+
+func (d *Deployer) pushEnvSingleHost(ctx context.Context, cfg *config.Config, srcPath string) error {
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return fmt.Errorf("read local env %s: %w", srcPath, err)
+	}
+	defer f.Close()
+
+	cmd := fmt.Sprintf("%s ctl env-push --app %s", ShellQuote(cfg.Target.DeployBin), ShellQuote(cfg.App))
+	return runSSHChecked(ctx, d.Runner, cfg.Target, cmd, f)
+}
+
+// PullEnv 通过控制面 Unix Socket 免 sudo 拉取生产 .env 文件。
+func (d *Deployer) PullEnv(ctx context.Context, cfg *config.Config, hostFilter, outPath string, stdout *bytes.Buffer) (string, error) {
+	hostCfg, chosen, err := pickTargetHost(cfg, hostFilter)
+	if err != nil {
+		return "", err
+	}
+	cmd := fmt.Sprintf("%s ctl env-pull --app %s", ShellQuote(hostCfg.Target.DeployBin), ShellQuote(hostCfg.App))
+	data, err := runSSHCapture(ctx, d.Runner, hostCfg.Target, cmd, nil)
+	if err != nil {
+		return "", fmt.Errorf("拉取节点 %s 环境变量失败: %w", chosen.Name, err)
+	}
+	if outPath == "-" {
+		if stdout != nil {
+			stdout.WriteString(data)
+		}
+		return "-", nil
+	}
+	destPath := resolveLocalEnvDest(hostCfg, outPath)
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return "", fmt.Errorf("create target dir: %w", err)
+	}
+	if err := os.WriteFile(destPath, []byte(data), 0o600); err != nil {
+		return "", fmt.Errorf("write %s: %w", destPath, err)
+	}
+	return destPath, nil
 }
 
 func forEachHost(cfg *config.Config, hostFilter, action string, fn func(hostCfg *config.Config, h config.ResolvedHost) error) error {
@@ -363,55 +488,6 @@ func forEachHost(cfg *config.Config, hostFilter, action string, fn func(hostCfg 
 	return nil
 }
 
-func (d *Deployer) statusSingleHost(ctx context.Context, cfg *config.Config) (daemon.StatusResponse, error) {
-	target := cfg.Target
-	cmd := strings.TrimSpace(fmt.Sprintf("%s %s status -c %s --json", serviceExecPrefix(target), ShellQuote(target.DeployBin), ShellQuote(remoteConfigPath(cfg))))
-	var stdout, stderr bytes.Buffer
-	if err := d.Runner.RunSSH(ctx, target, cmd, &stdout, &stderr); err != nil {
-		return daemon.StatusResponse{}, fmt.Errorf("remote status failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
-	}
-	var st daemon.StatusResponse
-	if err := json.Unmarshal(stdout.Bytes(), &st); err != nil {
-		return daemon.StatusResponse{}, fmt.Errorf("parse remote status json: %w", err)
-	}
-	return st, nil
-}
-
-// RemoteExec 在指定主机（默认主节点）的活跃版本上下文下运行应用命令。
-func (d *Deployer) RemoteExec(ctx context.Context, cfg *config.Config, hostFilter string, args []string) error {
-	hostCfg, chosen, err := pickTargetHost(cfg, hostFilter)
-	if err != nil {
-		return err
-	}
-	slog.Info("remote: executing app command on host", "name", chosen.Name, "host", chosen.Target.Host)
-	cmd := strings.TrimSpace(fmt.Sprintf("%s %s exec -c %s", serviceExecPrefix(hostCfg.Target), ShellQuote(hostCfg.Target.DeployBin), ShellQuote(remoteConfigPath(hostCfg))))
-	if len(args) > 0 {
-		cmd += " -- " + ShellJoin(args)
-	}
-	return d.Runner.RunSSH(ctx, hostCfg.Target, cmd, os.Stdout, os.Stderr)
-}
-
-// RemoteLogs 通过 journalctl 查看指定主机（默认主节点）的 systemd 服务日志。
-func (d *Deployer) RemoteLogs(ctx context.Context, cfg *config.Config, hostFilter string, follow bool, lines int) error {
-	hostCfg, chosen, err := pickTargetHost(cfg, hostFilter)
-	if err != nil {
-		return err
-	}
-	slog.Info("remote: streaming logs from host", "name", chosen.Name, "host", chosen.Target.Host)
-	return d.remoteServiceLogs(ctx, hostCfg.Target, hostCfg.App, follow, lines)
-}
-
-// RunRemoteShell 在指定主机（默认主节点）上直接执行 shell 命令。
-func (d *Deployer) RunRemoteShell(ctx context.Context, cfg *config.Config, hostFilter, command string) error {
-	hostCfg, chosen, err := pickTargetHost(cfg, hostFilter)
-	if err != nil {
-		return err
-	}
-	slog.Info("remote: running shell task on host", "name", chosen.Name, "host", chosen.Target.Host)
-	return d.Runner.RunSSH(ctx, hostCfg.Target, command, os.Stdout, os.Stderr)
-}
-
-// pickTargetHost 当指定 hostFilter 时选中该节点，否则优先返回 primary 主节点。
 func pickTargetHost(cfg *config.Config, hostFilter string) (*config.Config, config.ResolvedHost, error) {
 	hosts, err := cfg.ResolveHosts(hostFilter)
 	if err != nil {
@@ -431,167 +507,39 @@ func pickTargetHost(cfg *config.Config, hostFilter string) (*config.Config, conf
 	return hostCfg, chosen, nil
 }
 
-func (d *Deployer) installRemoteBinary(ctx context.Context, target config.TargetConfig, localPath, remoteDest string, force bool, tmpTag string) error {
-	needUpload := force
-	if !needUpload {
-		err := d.Runner.RunSSH(ctx, target, fmt.Sprintf("test -x %s", ShellQuote(remoteDest)), io.Discard, io.Discard)
-		needUpload = err != nil
-	}
-	if !needUpload {
-		return nil
-	}
-	tmpRemote := fmt.Sprintf("/tmp/laravel-deploy-%s.bin", tmpTag)
-	if err := d.Runner.Upload(ctx, target, localPath, tmpRemote); err != nil {
-		return err
-	}
-	installCmd := fmt.Sprintf("sudo install -m 0755 %s %s && rm -f %s",
-		ShellQuote(tmpRemote), ShellQuote(remoteDest), ShellQuote(tmpRemote))
-	return runSSHChecked(ctx, d.Runner, target, installCmd)
-}
-
-func (d *Deployer) ensureRemoteDaemonRunning(ctx context.Context, cfg *config.Config) error {
-	target := cfg.Target
-	if !d.isRemoteServiceActive(ctx, target, cfg.App) {
-		if err := d.startRemoteService(ctx, target, cfg.App); err != nil {
-			return fmt.Errorf("start systemd service: %w", err)
-		}
-	}
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := d.statusSingleHost(ctx, cfg); err == nil {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(300 * time.Millisecond):
-		}
-	}
-	return errors.New("timed out waiting for remote daemon admin API to become ready")
-}
-
-func (d *Deployer) syncRemoteConfigs(ctx context.Context, cfg *config.Config) (bool, error) {
-	target := cfg.Target
-	hasEnv := false
-	if target.EnvFile != "" {
-		if _, err := os.Stat(target.EnvFile); err != nil {
-			return false, fmt.Errorf("target env_file %s: %w", target.EnvFile, err)
-		}
-		hasEnv = true
-		if err := d.uploadAndPromoteFile(ctx, target, target.EnvFile, remoteEnvPath(cfg), 0o600, cfg.App+"-env"); err != nil {
-			return false, err
-		}
-	} else {
-		testCmd := strings.TrimSpace(fmt.Sprintf("%s test -f %s", serviceExecPrefix(target), ShellQuote(remoteEnvPath(cfg))))
-		if err := d.Runner.RunSSH(ctx, target, testCmd, io.Discard, io.Discard); err == nil {
-			hasEnv = true
-		}
-	}
-
-	remoteYAML, err := cfg.RenderRemoteYAML(target.RemoteDir, remoteStateDir(cfg), hasEnv)
-	if err != nil {
-		return false, err
-	}
-	if err := d.uploadContentAndPromote(ctx, target, remoteYAML, remoteConfigPath(cfg), 0o644, cfg.App+"-yaml"); err != nil {
-		return false, err
-	}
-	return hasEnv, nil
-}
-
-// uploadAndPromoteFile 先将本地文件上传至 /tmp 中转，再提权设置属主与权限并原子替换目标文件。
-func (d *Deployer) uploadAndPromoteFile(ctx context.Context, target config.TargetConfig, localPath, remoteDest string, mode os.FileMode, stageTag string) error {
-	stageNew := remoteDest + ".new"
-	tmpUpload := fmt.Sprintf("/tmp/laravel-deploy-stage-%s.tmp", stageTag)
-	if err := d.Runner.Upload(ctx, target, localPath, tmpUpload); err != nil {
-		return err
-	}
-	cmds := []string{
-		fmt.Sprintf("sudo mv -f %s %s", ShellQuote(tmpUpload), ShellQuote(stageNew)),
-	}
-	if target.ServiceUser != "" {
-		cmds = append(cmds, fmt.Sprintf("sudo chown %s:%s %s", ShellQuote(target.ServiceUser), ShellQuote(target.ServiceUser), ShellQuote(stageNew)))
-	}
-	cmds = append(cmds,
-		fmt.Sprintf("sudo chmod %04o %s", mode, ShellQuote(stageNew)),
-		fmt.Sprintf("sudo mv -f %s %s", ShellQuote(stageNew), ShellQuote(remoteDest)),
-	)
-	return runSSHChecked(ctx, d.Runner, target, strings.Join(cmds, " && "))
-}
-
-func (d *Deployer) uploadContentAndPromote(ctx context.Context, target config.TargetConfig, data []byte, remoteDest string, mode os.FileMode, stageTag string) error {
-	tmpLocal, cleanup, err := writeTempUploadFile(data)
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-	return d.uploadAndPromoteFile(ctx, target, tmpLocal, remoteDest, mode, stageTag)
-}
-
-func (d *Deployer) uploadContent(ctx context.Context, target config.TargetConfig, data []byte, remotePath string) error {
-	tmpLocal, cleanup, err := writeTempUploadFile(data)
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-	return d.Runner.Upload(ctx, target, tmpLocal, remotePath)
-}
-
-func writeTempUploadFile(data []byte) (string, func(), error) {
-	f, err := os.CreateTemp("", "laravel-deploy-upload-*")
-	if err != nil {
-		return "", nil, err
-	}
-	tmpLocal := f.Name()
-	cleanup := func() { _ = os.Remove(tmpLocal) }
-
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		cleanup()
-		return "", nil, err
-	}
-	if err := f.Close(); err != nil {
-		cleanup()
-		return "", nil, err
-	}
-	return tmpLocal, cleanup, nil
-}
-
-func (d *Deployer) waitRemoteRelease(ctx context.Context, cfg *config.Config, wantReleaseID string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		st, err := d.statusSingleHost(ctx, cfg)
-		if err == nil && st.CurrentReleaseID == wantReleaseID {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(400 * time.Millisecond):
-		}
-	}
-	return fmt.Errorf("timed out waiting for remote release %s to become active", wantReleaseID)
-}
-
 func remoteStateDir(cfg *config.Config) string {
-	return cmp.Or(cfg.Target.StateDir, "/var/lib/laravel-deploy/"+cfg.App)
+	return filepath.ToSlash(cmp.Or(cfg.Target.StateDir, "/var/lib/laravel-deploy/"+cfg.App))
 }
 
-func remoteConfigPath(cfg *config.Config) string {
-	return filepath.ToSlash(filepath.Join(remoteStateDir(cfg), "config.yaml"))
-}
-
-func remotePackagePath(cfg *config.Config) string {
-	return filepath.ToSlash(filepath.Join(remoteStateDir(cfg), "app.pkg"))
-}
-
-func remoteEnvPath(cfg *config.Config) string {
-	return filepath.ToSlash(filepath.Join(cfg.Target.RemoteDir, ".env"))
-}
-
-// serviceExecPrefix 返回在远程以守护进程属主身份执行 reload/status/exec 的命令前缀。
-func serviceExecPrefix(target config.TargetConfig) string {
-	if target.ServiceUser != "" {
-		return "sudo -u " + ShellQuote(target.ServiceUser)
+func resolveLocalEnvSource(cfg *config.Config, explicit string) string {
+	if p := strings.TrimSpace(explicit); p != "" {
+		if !filepath.IsAbs(p) && cfg.ConfigDir != "" {
+			return filepath.Join(cfg.ConfigDir, p)
+		}
+		return p
 	}
-	return "sudo"
+	if cfg.Target.EnvFile != "" {
+		return cfg.Target.EnvFile
+	}
+	candidate := filepath.Join(cfg.ConfigDir, ".env")
+	if _, err := os.Stat(candidate); err == nil {
+		return candidate
+	}
+	return ""
+}
+
+func resolveLocalEnvDest(cfg *config.Config, explicit string) string {
+	if p := strings.TrimSpace(explicit); p != "" {
+		if !filepath.IsAbs(p) && cfg.ConfigDir != "" {
+			return filepath.Join(cfg.ConfigDir, p)
+		}
+		return p
+	}
+	if cfg.Target.EnvFile != "" {
+		return cfg.Target.EnvFile
+	}
+	if cfg.Target.Dir != "" {
+		return filepath.Join(cfg.Target.Dir, ".env")
+	}
+	return filepath.Join(cfg.ConfigDir, ".env.remote")
 }

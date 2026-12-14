@@ -2,11 +2,15 @@ package config
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -22,21 +26,14 @@ const (
 	ModeWeb      = "web"
 	ModeWorker   = "worker"
 	ModeSchedule = "schedule"
-
-	RuntimeGo   = "go"
-	RuntimeRust = "rust"
-	RuntimePHP  = "php"
-
-	SourcePackage = "package"
-	SourceGit     = "git"
 )
 
-var validAppName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
-// Duration 是支持 YAML 字符串（如 "30s"、"2m"）的时长类型。
+// Duration 支持 YAML 时长字符串（如 "30s"、"2m"）。
 type Duration time.Duration
 
-// UnmarshalYAML 解析 YAML 中的 Go 时长字符串。
+// UnmarshalYAML 解析 YAML 时长字符串。
 func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
 	if value.Kind != yaml.ScalarNode {
 		return fmt.Errorf("duration must be a scalar string, got kind %d", value.Kind)
@@ -49,7 +46,7 @@ func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
-// MarshalYAML 将时长序列化为 Go 时长字符串。
+// MarshalYAML 将时长序列化为标准字符串。
 func (d Duration) MarshalYAML() (any, error) {
 	return time.Duration(d).String(), nil
 }
@@ -59,10 +56,10 @@ func (d Duration) Std() time.Duration {
 	return time.Duration(d)
 }
 
-// ByteSize 是支持 KB/MB/GB/KiB/MiB/GiB 单位的字节大小类型。
+// ByteSize 支持 SI/IEC 字节单位字符串（如 "512MiB"、"1GiB"）。
 type ByteSize int64
 
-// UnmarshalYAML 解析 YAML 中的字节大小字符串或整数。
+// UnmarshalYAML 解析 YAML 字节大小。
 func (b *ByteSize) UnmarshalYAML(value *yaml.Node) error {
 	if value.Kind != yaml.ScalarNode {
 		return fmt.Errorf("byte size must be a scalar, got kind %d", value.Kind)
@@ -90,7 +87,7 @@ func (b ByteSize) MarshalYAML() (any, error) {
 	}
 }
 
-// ParseByteSize 解析字节数或带单位字符串（支持 SI/IEC 单位，如 512MB、1GiB）。
+// ParseByteSize 解析字节数或带单位字符串。
 func ParseByteSize(raw string) (ByteSize, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -106,139 +103,46 @@ func ParseByteSize(raw string) (ByteSize, error) {
 	return ByteSize(v), nil
 }
 
-// Config 定义单个应用的声明式 laravel-deploy 配置。
+// Config 定义单个 Laravel Go 应用的声明式部署配置。
 type Config struct {
-	App                 string                   `yaml:"app"`
-	Runtime             string                   `yaml:"runtime,omitempty"`
-	DefaultTarget       string                   `yaml:"default_target,omitempty"`
-	Source              string                   `yaml:"source,omitempty"`
-	Executable          string                   `yaml:"executable,omitempty"`
-	PackagePath         string                   `yaml:"package_path,omitempty"`
-	AppDir              string                   `yaml:"app_dir,omitempty"`
-	StateDir            string                   `yaml:"state_dir,omitempty"`
-	EnvFile             string                   `yaml:"env_file,omitempty"`
-	SharedDirs          []string                 `yaml:"shared_dirs,omitempty"`
-	SymlinkEnv          *bool                    `yaml:"symlink_env,omitempty"`
-	MaxDraining         int                      `yaml:"max_draining,omitempty"`
-	MemoryCheckInterval Duration                 `yaml:"memory_check_interval,omitempty"`
-	Build               BuildConfig              `yaml:"build,omitempty"`
-	Git                 GitSourceConfig          `yaml:"git,omitempty"`
-	Services            map[string]ServiceConfig `yaml:"services"`
-	Rollout             []RolloutStep            `yaml:"rollout,omitempty"`
-	Tasks               map[string]TaskConfig    `yaml:"tasks,omitempty"`
+	App           string                   `yaml:"app"`
+	DefaultTarget string                   `yaml:"default_target,omitempty"`
+	Migrate       bool                     `yaml:"migrate,omitempty"`
+	SharedDirs    []string                 `yaml:"shared_dirs,omitempty"`
+	Build         BuildConfig              `yaml:"build,omitempty"`
+	Services      map[string]ServiceConfig `yaml:"services"`
 
 	ConfigDir string       `yaml:"-"`
 	Target    TargetConfig `yaml:"-"`
 }
 
-// RolloutStep 定义发布编排流水线中的单个步骤（run 命令、单个服务或整类模式）。
-type RolloutStep struct {
-	Run     []string `yaml:"run,omitempty"`
-	On      string   `yaml:"on,omitempty"`
-	Service string   `yaml:"service,omitempty"`
-	Mode    string   `yaml:"mode,omitempty"`
-}
-
-// EffectiveRollout 返回当前配置生效的发布编排步骤列表。
-func (c *Config) EffectiveRollout() []RolloutStep {
-	if len(c.Rollout) > 0 {
-		out := make([]RolloutStep, len(c.Rollout))
-		copy(out, c.Rollout)
-		return out
-	}
-	return []RolloutStep{
-		{Mode: ModeWeb},
-		{Mode: ModeWorker},
-		{Mode: ModeSchedule},
-	}
-}
-
-// ShouldSymlinkEnv 返回是否需要在版本目录中创建指向 env_file 的 .env 软链。
-func (c *Config) ShouldSymlinkEnv() bool {
-	if c.SymlinkEnv != nil {
-		return *c.SymlinkEnv
-	}
-	return c.Runtime == RuntimePHP
-}
-
-// SharedDir 返回应用根目录（shared_dirs 中的持久化目录直接挂载在此目录下）。
-func (c *Config) SharedDir() string {
-	return c.AppDir
-}
-
-// RepoDir 返回工具状态目录下的 Git 镜像仓库路径。
-func (c *Config) RepoDir() string {
-	return filepath.Join(c.StateDir, "repo")
-}
-
-// ReleasesDir 返回工具状态目录下的版本解压目录路径。
-func (c *Config) ReleasesDir() string {
-	return filepath.Join(c.StateDir, "releases")
-}
-
-// StateFile 返回工具状态目录下的持久化状态文件路径。
-func (c *Config) StateFile() string {
-	return filepath.Join(c.StateDir, "state.json")
-}
-
-// AdminFile 返回工具状态目录下的本地管理接口元数据文件路径。
-func (c *Config) AdminFile() string {
-	return filepath.Join(c.StateDir, "admin.json")
-}
-
-// MaxShutdownTimeout 返回全部服务中最大的优雅停机时长。
-func (c *Config) MaxShutdownTimeout() time.Duration {
-	var maxTimeout time.Duration
-	for _, svc := range c.Services {
-		if svc.ShutdownTimeout.Std() > maxTimeout {
-			maxTimeout = svc.ShutdownTimeout.Std()
-		}
-	}
-	return maxTimeout
-}
-
-// BuildConfig 定义本地打包构建参数。
+// BuildConfig 定义本机交叉编译与静态资源打包参数。
 type BuildConfig struct {
-	Command string   `yaml:"command,omitempty"`
-	OS      string   `yaml:"os,omitempty"`
 	Arch    string   `yaml:"arch,omitempty"`
-	Binary  string   `yaml:"binary,omitempty"`
+	Command string   `yaml:"command,omitempty"`
 	Include []string `yaml:"include,omitempty"`
 }
 
-// GitSourceConfig 定义服务端 Git 拉取与版本目录构建配置。
-type GitSourceConfig struct {
-	URL           string   `yaml:"url"`
-	Branch        string   `yaml:"branch,omitempty"`
-	BuildCommands []string `yaml:"build_commands,omitempty"`
-}
-
-// ServiceConfig 定义单个托管进程或整分钟调度任务的配置。
+// ServiceConfig 定义单个托管服务（web、worker 或 schedule）的配置。
 type ServiceConfig struct {
-	Mode             string            `yaml:"mode"`
-	Executable       string            `yaml:"executable,omitempty"`
-	Command          []string          `yaml:"command,omitempty"`
-	RestartCommand   []string          `yaml:"restart_command,omitempty"`
-	Env              map[string]string `yaml:"env,omitempty"`
-	Replicas         int               `yaml:"replicas,omitempty"`
-	Listen           string            `yaml:"listen,omitempty"`
-	PortEnv          string            `yaml:"port_env,omitempty"`
-	HostEnv          string            `yaml:"host_env,omitempty"`
-	HealthPath       string            `yaml:"health_path,omitempty"`
-	HealthTimeout    Duration          `yaml:"health_timeout,omitempty"`
-	HealthInterval   Duration          `yaml:"health_interval,omitempty"`
-	Streaming        *bool             `yaml:"streaming,omitempty"`
-	MinReady         Duration          `yaml:"min_ready,omitempty"`
-	ShutdownTimeout  Duration          `yaml:"shutdown_timeout,omitempty"`
-	MemoryLimit      ByteSize          `yaml:"memory_limit,omitempty"`
-	MaxMemoryRestart ByteSize          `yaml:"max_memory_restart,omitempty"`
-	CPUCores         float64           `yaml:"cpu_cores,omitempty"`
-	Nice             int               `yaml:"nice,omitempty"`
-	OOMScoreAdj      *int              `yaml:"oom_score_adj,omitempty"`
-	LogFile          string            `yaml:"log_file,omitempty"`
+	Mode            string            `yaml:"mode"`
+	Command         []string          `yaml:"command,omitempty"`
+	Env             map[string]string `yaml:"env,omitempty"`
+	Replicas        int               `yaml:"replicas,omitempty"`
+	Listen          string            `yaml:"listen,omitempty"`
+	PortEnv         string            `yaml:"port_env,omitempty"`
+	HostEnv         string            `yaml:"host_env,omitempty"`
+	HealthPath      string            `yaml:"health_path,omitempty"`
+	HealthTimeout   Duration          `yaml:"health_timeout,omitempty"`
+	HealthInterval  Duration          `yaml:"health_interval,omitempty"`
+	Streaming       *bool             `yaml:"streaming,omitempty"`
+	ShutdownTimeout Duration          `yaml:"shutdown_timeout,omitempty"`
+	MemoryLimit     ByteSize          `yaml:"memory_limit,omitempty"`
+	CPUCores        float64           `yaml:"cpu_cores,omitempty"`
+	Nice            int               `yaml:"nice,omitempty"`
 }
 
-// IsStreaming 返回 web 服务是否启用流式立即刷出。
+// IsStreaming 返回 web 服务是否启用流式响应立即刷出。
 func (s ServiceConfig) IsStreaming() bool {
 	if s.Streaming == nil {
 		return true
@@ -246,23 +150,7 @@ func (s ServiceConfig) IsStreaming() bool {
 	return *s.Streaming
 }
 
-// TargetOOMScoreAdj 返回子进程的 Linux oom_score_adj 配置值。
-func (s ServiceConfig) TargetOOMScoreAdj() int {
-	if s.OOMScoreAdj == nil {
-		return 0
-	}
-	return *s.OOMScoreAdj
-}
-
-// TaskConfig 定义可通过 laravel-deploy run 执行的命名任务。
-type TaskConfig struct {
-	Description string   `yaml:"description,omitempty"`
-	App         []string `yaml:"app,omitempty"`
-	Shell       string   `yaml:"shell,omitempty"`
-	Local       string   `yaml:"local,omitempty"`
-}
-
-// HostConfig 定义多服务器部署目标中的单个节点配置。
+// HostConfig 定义多机部署拓扑中的单个节点。
 type HostConfig struct {
 	Name        string                     `yaml:"name"`
 	Host        string                     `yaml:"host"`
@@ -279,12 +167,11 @@ type HostConfig struct {
 	Overrides   map[string]ServiceOverride `yaml:"overrides,omitempty"`
 }
 
-// TargetConfig 定义远程部署目标配置（位于 deploy/targets/<target>/laravel-deploy.yaml）。
+// TargetConfig 定义 deploy/targets/<target>/laravel-deploy.yaml 中的目标覆盖配置。
 type TargetConfig struct {
 	Name        string                     `yaml:"-"`
 	Dir         string                     `yaml:"-"`
 	App         string                     `yaml:"app,omitempty"`
-	GitBranch   string                     `yaml:"git_branch,omitempty"`
 	Host        string                     `yaml:"host,omitempty"`
 	SSHPort     int                        `yaml:"ssh_port,omitempty"`
 	SSHKey      string                     `yaml:"ssh_key,omitempty"`
@@ -298,31 +185,40 @@ type TargetConfig struct {
 	Hosts       []HostConfig               `yaml:"hosts,omitempty"`
 }
 
-// ResolvedHost 表示展平继承默认参数后的单个可部署节点。
-type ResolvedHost struct {
-	Name      string
-	Target    TargetConfig
-	Services  []string
-	Primary   bool
-	Overrides map[string]ServiceOverride
-}
-
-// ServiceOverride 定义按目标环境或单机节点覆盖的服务字段。
+// ServiceOverride 定义按目标环境或节点覆盖的服务参数。
 type ServiceOverride struct {
-	Executable       *string           `yaml:"executable,omitempty"`
-	Command          []string          `yaml:"command,omitempty"`
-	RestartCommand   []string          `yaml:"restart_command,omitempty"`
-	Replicas         *int              `yaml:"replicas,omitempty"`
-	Listen           *string           `yaml:"listen,omitempty"`
-	ShutdownTimeout  *Duration         `yaml:"shutdown_timeout,omitempty"`
-	MemoryLimit      *ByteSize         `yaml:"memory_limit,omitempty"`
-	MaxMemoryRestart *ByteSize         `yaml:"max_memory_restart,omitempty"`
-	CPUCores         *float64          `yaml:"cpu_cores,omitempty"`
-	Streaming        *bool             `yaml:"streaming,omitempty"`
-	Env              map[string]string `yaml:"env,omitempty"`
+	Command         []string          `yaml:"command,omitempty"`
+	Replicas        *int              `yaml:"replicas,omitempty"`
+	Listen          *string           `yaml:"listen,omitempty"`
+	ShutdownTimeout *Duration         `yaml:"shutdown_timeout,omitempty"`
+	MemoryLimit     *ByteSize         `yaml:"memory_limit,omitempty"`
+	CPUCores        *float64          `yaml:"cpu_cores,omitempty"`
+	Streaming       *bool             `yaml:"streaming,omitempty"`
+	Env             map[string]string `yaml:"env,omitempty"`
 }
 
-// Load 读取并校验指定路径的 laravel-deploy.yaml。
+// ControlUser 返回与业务用户分离的守护控制面系统用户名。
+func ControlUser(serviceUser string) string {
+	return serviceUser + "-ctl"
+}
+
+// SocketPath 返回指定应用的控制面 Unix Domain Socket 路径。
+func SocketPath(app string) string {
+	return fmt.Sprintf("/run/laravel-deploy-%s/control.sock", app)
+}
+
+// MaxShutdownTimeout 返回所有托管服务中最大的优雅停机时长。
+func (c *Config) MaxShutdownTimeout() time.Duration {
+	var maxTimeout time.Duration
+	for _, svc := range c.Services {
+		if svc.ShutdownTimeout.Std() > maxTimeout {
+			maxTimeout = svc.ShutdownTimeout.Std()
+		}
+	}
+	return maxTimeout
+}
+
+// Load 读取并校验根目录 laravel-deploy.yaml。
 func Load(path string) (*Config, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
@@ -344,74 +240,7 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
-// DiscoverTargets 扫描配置目录下的 deploy/targets/*/laravel-deploy.yaml 并返回排序后的目标名称列表。
-func DiscoverTargets(configDir string) ([]string, error) {
-	targetsDir := filepath.Join(configDir, "deploy", "targets")
-	entries, err := os.ReadDir(targetsDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("scan deploy targets %s: %w", targetsDir, err)
-	}
-	var names []string
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		targetYAML := filepath.Join(targetsDir, entry.Name(), "laravel-deploy.yaml")
-		if info, err := os.Stat(targetYAML); err == nil && info.Mode().IsRegular() {
-			names = append(names, entry.Name())
-		}
-	}
-	sort.Strings(names)
-	return names, nil
-}
-
-// ResolveTargetName 解析必填远程部署目标名称，依次读取显式参数、default_target 与唯一发现的目标。
-func ResolveTargetName(cfg *Config, explicit string) (string, error) {
-	if t := strings.TrimSpace(explicit); t != "" {
-		return t, nil
-	}
-	if t := strings.TrimSpace(cfg.DefaultTarget); t != "" {
-		return t, nil
-	}
-	targets, err := DiscoverTargets(cfg.ConfigDir)
-	if err != nil {
-		return "", err
-	}
-	switch len(targets) {
-	case 0:
-		return "", errors.New("未找到部署目标，请在 deploy/targets/<target>/laravel-deploy.yaml 中配置或通过 -t/--target 指定")
-	case 1:
-		return targets[0], nil
-	default:
-		return "", fmt.Errorf("存在多个部署目标 (%s)，请通过 -t/--target 指定或在配置中设置 default_target", strings.Join(targets, ", "))
-	}
-}
-
-// InferOptionalTarget 为支持本地与远程双模式的命令判断目标名称及是否进入远程模式。
-func InferOptionalTarget(cfg *Config, explicit string) (string, bool, error) {
-	if t := strings.TrimSpace(explicit); t != "" {
-		return t, true, nil
-	}
-	if _, err := os.Stat(cfg.AdminFile()); err == nil {
-		return "", false, nil
-	}
-	if t := strings.TrimSpace(cfg.DefaultTarget); t != "" {
-		return t, true, nil
-	}
-	targets, err := DiscoverTargets(cfg.ConfigDir)
-	if err != nil {
-		return "", false, err
-	}
-	if len(targets) == 1 {
-		return targets[0], true, nil
-	}
-	return "", false, nil
-}
-
-// LoadWithTarget 读取主配置并合并 deploy/targets/<target>/laravel-deploy.yaml 中的目标覆盖。
+// LoadWithTarget 读取项目主配置并合并 deploy/targets/<target>/laravel-deploy.yaml。
 func LoadWithTarget(rootPath, targetName string) (*Config, error) {
 	cfg, err := Load(rootPath)
 	if err != nil {
@@ -432,18 +261,9 @@ func LoadWithTarget(rootPath, targetName string) (*Config, error) {
 	}
 	target.Name = targetName
 	target.Dir = filepath.Dir(targetPath)
-	origDefaultPkg := filepath.Join(cfg.ConfigDir, cfg.App+".pkg")
+
 	if appName := strings.TrimSpace(target.App); appName != "" {
 		cfg.App = appName
-		if cfg.PackagePath == origDefaultPkg {
-			cfg.PackagePath = filepath.Join(cfg.ConfigDir, cfg.App+".pkg")
-		}
-	}
-	if branch := strings.TrimSpace(target.GitBranch); branch != "" {
-		if cfg.Source != SourceGit {
-			return nil, fmt.Errorf("target %q git_branch is only supported when source is git", targetName)
-		}
-		cfg.Git.Branch = branch
 	}
 	if target.SSHPort == 0 {
 		target.SSHPort = 22
@@ -491,10 +311,249 @@ func LoadWithTarget(rootPath, targetName string) (*Config, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	if err := cfg.ValidateTarget(); err != nil {
+	if _, err := cfg.ResolveHosts(""); err != nil {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// DiscoverTargets 扫描 deploy/targets/*/laravel-deploy.yaml 并返回排序后的目标名称。
+func DiscoverTargets(configDir string) ([]string, error) {
+	targetsDir := filepath.Join(configDir, "deploy", "targets")
+	entries, err := os.ReadDir(targetsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("scan deploy targets %s: %w", targetsDir, err)
+	}
+	var names []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		targetYAML := filepath.Join(targetsDir, entry.Name(), "laravel-deploy.yaml")
+		if info, err := os.Stat(targetYAML); err == nil && info.Mode().IsRegular() {
+			names = append(names, entry.Name())
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// ResolveTargetName 按显式参数、default_target 与唯一发现目标顺序解析目标名。
+func ResolveTargetName(cfg *Config, explicit string) (string, error) {
+	if t := strings.TrimSpace(explicit); t != "" {
+		return t, nil
+	}
+	if t := strings.TrimSpace(cfg.DefaultTarget); t != "" {
+		return t, nil
+	}
+	targets, err := DiscoverTargets(cfg.ConfigDir)
+	if err != nil {
+		return "", err
+	}
+	switch len(targets) {
+	case 0:
+		return "", errors.New("未找到部署目标，请在 deploy/targets/<target>/laravel-deploy.yaml 中配置或通过 -t/--target 指定")
+	case 1:
+		return targets[0], nil
+	default:
+		return "", fmt.Errorf("存在多个部署目标 (%s)，请通过 -t/--target 指定或在配置中设置 default_target", strings.Join(targets, ", "))
+	}
+}
+
+func (c *Config) applyDefaults() {
+	if c.Build.Arch == "" {
+		c.Build.Arch = "amd64"
+	}
+	if len(c.Build.Include) == 0 {
+		c.Build.Include = []string{"public"}
+	}
+	if c.SharedDirs == nil {
+		c.SharedDirs = []string{"storage"}
+	}
+
+	for name, svc := range c.Services {
+		if svc.Replicas == 0 {
+			svc.Replicas = 1
+		}
+		if svc.ShutdownTimeout == 0 {
+			if svc.Mode == ModeSchedule {
+				svc.ShutdownTimeout = Duration(5 * time.Minute)
+			} else {
+				svc.ShutdownTimeout = Duration(30 * time.Second)
+			}
+		}
+		switch svc.Mode {
+		case ModeWeb:
+			if len(svc.Command) == 0 {
+				svc.Command = []string{"serve"}
+			}
+			if svc.PortEnv == "" {
+				svc.PortEnv = "SERVER_PORT"
+			}
+			if svc.HostEnv == "" {
+				svc.HostEnv = "SERVER_HOST"
+			}
+			if svc.HealthPath == "" {
+				svc.HealthPath = "/up"
+			}
+			if svc.HealthTimeout == 0 {
+				svc.HealthTimeout = Duration(30 * time.Second)
+			}
+			if svc.HealthInterval == 0 {
+				svc.HealthInterval = Duration(200 * time.Millisecond)
+			}
+		case ModeSchedule:
+			if len(svc.Command) == 0 {
+				svc.Command = []string{"schedule:run"}
+			}
+		}
+		c.Services[name] = svc
+	}
+}
+
+// Validate 校验应用配置字段的完整性与取值范围。
+func (c *Config) Validate() error {
+	if !validName.MatchString(c.App) {
+		return fmt.Errorf("invalid app name %q: must match %s", c.App, validName.String())
+	}
+	switch c.Build.Arch {
+	case "amd64", "arm64":
+	default:
+		return fmt.Errorf("unsupported build.arch %q (expected amd64 or arm64)", c.Build.Arch)
+	}
+	if len(c.Services) == 0 {
+		return errors.New("at least one service must be defined")
+	}
+
+	seenShared := make(map[string]struct{}, len(c.SharedDirs))
+	for _, rawDir := range c.SharedDirs {
+		if rawDir == "" || strings.ContainsRune(rawDir, '\\') || strings.HasPrefix(rawDir, "/") {
+			return fmt.Errorf("invalid shared_dirs entry %q", rawDir)
+		}
+		cleaned := path.Clean(filepath.ToSlash(rawDir))
+		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+			return fmt.Errorf("shared_dirs entry %q escapes release directory", rawDir)
+		}
+		if _, dup := seenShared[cleaned]; dup {
+			return fmt.Errorf("duplicate shared_dirs entry %q", rawDir)
+		}
+		seenShared[cleaned] = struct{}{}
+	}
+
+	seenListens := make(map[string]string)
+	for name, svc := range c.Services {
+		if !validName.MatchString(name) {
+			return fmt.Errorf("invalid service name %q: must match %s", name, validName.String())
+		}
+		switch svc.Mode {
+		case ModeWeb:
+			if svc.Listen == "" {
+				return fmt.Errorf("service %q (web) requires listen address", name)
+			}
+			if _, _, err := net.SplitHostPort(svc.Listen); err != nil {
+				return fmt.Errorf("service %q invalid listen address %q: %w", name, svc.Listen, err)
+			}
+			if prev, exists := seenListens[svc.Listen]; exists {
+				return fmt.Errorf("service %q listen address %q duplicates service %q", name, svc.Listen, prev)
+			}
+			seenListens[svc.Listen] = name
+			if !strings.HasPrefix(svc.HealthPath, "/") {
+				return fmt.Errorf("service %q health_path %q must start with '/'", name, svc.HealthPath)
+			}
+			if svc.HealthTimeout.Std() <= 0 || svc.HealthInterval.Std() <= 0 {
+				return fmt.Errorf("service %q health_timeout and health_interval must be positive", name)
+			}
+		case ModeWorker:
+			if len(svc.Command) == 0 {
+				return fmt.Errorf("service %q (worker) requires command", name)
+			}
+		case ModeSchedule:
+			if svc.Replicas != 1 {
+				return fmt.Errorf("service %q (schedule) must have replicas = 1, got %d", name, svc.Replicas)
+			}
+		default:
+			return fmt.Errorf("service %q has unsupported mode %q (expected web, worker, or schedule)", name, svc.Mode)
+		}
+
+		if svc.Replicas < 1 {
+			return fmt.Errorf("service %q replicas must be >= 1, got %d", name, svc.Replicas)
+		}
+		if svc.ShutdownTimeout.Std() <= 0 {
+			return fmt.Errorf("service %q shutdown_timeout must be positive", name)
+		}
+		if svc.MemoryLimit < 0 {
+			return fmt.Errorf("service %q memory_limit must be >= 0", name)
+		}
+		if svc.CPUCores < 0 {
+			return fmt.Errorf("service %q cpu_cores must be >= 0, got %v", name, svc.CPUCores)
+		}
+		if svc.Nice < -20 || svc.Nice > 19 {
+			return fmt.Errorf("service %q nice must be between -20 and 19, got %d", name, svc.Nice)
+		}
+	}
+	return nil
+}
+
+// DaemonSpec 保存注入到控制面 systemd unit 环境变量中的极简运行时清单。
+type DaemonSpec struct {
+	App        string           `json:"app"`
+	AppDir     string           `json:"app_dir"`
+	StateDir   string           `json:"state_dir"`
+	SocketPath string           `json:"socket_path"`
+	SharedDirs []string         `json:"shared_dirs,omitempty"`
+	Migrate    bool             `json:"migrate,omitempty"`
+	Webs       []WebServiceSpec `json:"webs,omitempty"`
+	Workers    []WorkerSpec     `json:"workers,omitempty"`
+	Schedules  []string         `json:"schedules,omitempty"`
+}
+
+// WebServiceSpec 描述单个 web 服务在控制面反代与切流阶段的参数。
+type WebServiceSpec struct {
+	Name            string `json:"name"`
+	Listen          string `json:"listen"`
+	Replicas        int    `json:"replicas"`
+	HostEnv         string `json:"host_env"`
+	PortEnv         string `json:"port_env"`
+	HealthPath      string `json:"health_path"`
+	HealthTimeoutMs int64  `json:"health_timeout_ms"`
+	HealthIntvMs    int64  `json:"health_interval_ms"`
+	Streaming       bool   `json:"streaming"`
+	ShutdownMs      int64  `json:"shutdown_timeout_ms"`
+}
+
+// WorkerSpec 描述单个 worker 服务在控制面切流阶段的参数。
+type WorkerSpec struct {
+	Name       string `json:"name"`
+	Replicas   int    `json:"replicas"`
+	ShutdownMs int64  `json:"shutdown_timeout_ms"`
+}
+
+// Encode 将 DaemonSpec 编码为单行 Base64 字符串供 systemd Environment 注入。
+func (s DaemonSpec) Encode() (string, error) {
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(raw), nil
+}
+
+// DecodeDaemonSpec 解码 Base64 编码的 DaemonSpec。
+func DecodeDaemonSpec(encoded string) (DaemonSpec, error) {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+	if err != nil {
+		return DaemonSpec{}, fmt.Errorf("decode daemon spec base64: %w", err)
+	}
+	var spec DaemonSpec
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		return DaemonSpec{}, fmt.Errorf("unmarshal daemon spec json: %w", err)
+	}
+	if spec.App == "" || spec.StateDir == "" || spec.SocketPath == "" {
+		return DaemonSpec{}, errors.New("incomplete daemon spec: app, state_dir, and socket_path are required")
+	}
+	return spec, nil
 }
 
 func decodeStrictYAML(data []byte, out any) error {

@@ -8,11 +8,18 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-
-	"gopkg.in/yaml.v3"
 )
 
-// ResolveHosts 将单机或 hosts 列表解析为按声明顺序排列的可部署节点列表。
+// ResolvedHost 表示展平默认参数后的单个远程部署节点。
+type ResolvedHost struct {
+	Name      string
+	Target    TargetConfig
+	Services  []string
+	Primary   bool
+	Overrides map[string]ServiceOverride
+}
+
+// ResolveHosts 将单机或 hosts 列表解析为按声明顺序排列的节点列表。
 func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 	allServices := make([]string, 0, len(c.Services))
 	for name := range c.Services {
@@ -63,8 +70,8 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 	seenNames := make(map[string]struct{}, len(c.Target.Hosts))
 	primaryCount := 0
 	for _, h := range c.Target.Hosts {
-		if !validAppName.MatchString(h.Name) {
-			return nil, fmt.Errorf("invalid host name %q: must match %s", h.Name, validAppName.String())
+		if !validName.MatchString(h.Name) {
+			return nil, fmt.Errorf("invalid host name %q: must match %s", h.Name, validName.String())
 		}
 		if _, dup := seenNames[h.Name]; dup {
 			return nil, fmt.Errorf("duplicate host name %q", h.Name)
@@ -142,13 +149,9 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 	}
 
 	for svcName, count := range serviceHostCounts {
-		if count <= 1 {
-			continue
-		}
-		mode := c.Services[svcName].Mode
-		if mode == ModeSchedule {
+		if count > 1 && c.Services[svcName].Mode == ModeSchedule {
 			slog.Warn("config: schedule service enabled on multiple hosts, ensure distributed lock is configured",
-				"service", svcName, "mode", mode, "hosts", count)
+				"service", svcName, "hosts", count)
 		}
 	}
 
@@ -163,13 +166,13 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 	return nil, fmt.Errorf("host %q not found in target %q", filterName, c.Target.Name)
 }
 
-// ConfigForHost 生成裁剪为单个节点服务集合、发布编排与覆盖参数的独立配置副本。
+// ConfigForHost 生成裁剪为单个节点服务集合与覆写参数的独立配置副本。
 func (c *Config) ConfigForHost(rh ResolvedHost) (*Config, error) {
 	clone := *c
 	clone.Target = rh.Target
+	clone.Migrate = c.Migrate && rh.Primary
 
 	allowed := make(map[string]ServiceConfig, len(rh.Services))
-	modeSet := make(map[string]bool)
 	for _, svcName := range rh.Services {
 		svc, ok := c.Services[svcName]
 		if !ok {
@@ -180,72 +183,60 @@ func (c *Config) ConfigForHost(rh ResolvedHost) (*Config, error) {
 	if err := applyOverrides(allowed, rh.Overrides, fmt.Sprintf("host %q", rh.Name)); err != nil {
 		return nil, err
 	}
-	for _, svc := range allowed {
-		modeSet[svc.Mode] = true
-	}
 	clone.Services = allowed
-
-	if len(c.Rollout) > 0 {
-		var filtered []RolloutStep
-		for _, step := range c.Rollout {
-			switch {
-			case len(step.Run) > 0:
-				if step.On == "all" || rh.Primary {
-					stepCopy := step
-					stepCopy.Run = append([]string(nil), step.Run...)
-					filtered = append(filtered, stepCopy)
-				}
-			case step.Service != "":
-				if _, ok := allowed[step.Service]; ok {
-					filtered = append(filtered, step)
-				}
-			case step.Mode != "":
-				if modeSet[step.Mode] {
-					filtered = append(filtered, step)
-				}
-			}
-		}
-		clone.Rollout = filtered
-	} else {
-		clone.Rollout = nil
-	}
-
-	if len(clone.Services) > 0 {
-		if err := clone.Validate(); err != nil {
-			return nil, err
-		}
+	if err := clone.Validate(); err != nil {
+		return nil, err
 	}
 	return &clone, nil
 }
 
-// RenderRemoteYAML 生成部署到远端状态目录的独立 config.yaml 内容。
-func (c *Config) RenderRemoteYAML(appDir, stateDir string, hasRemoteEnv bool) ([]byte, error) {
-	remoteCfg := *c
-	remoteCfg.DefaultTarget = ""
-	remoteCfg.AppDir = filepath.ToSlash(appDir)
-	remoteCfg.StateDir = filepath.ToSlash(stateDir)
-	remoteCfg.PackagePath = filepath.ToSlash(filepath.Join(stateDir, "app.pkg"))
-	if hasRemoteEnv {
-		remoteCfg.EnvFile = filepath.ToSlash(filepath.Join(appDir, ".env"))
-	} else {
-		remoteCfg.EnvFile = ""
-	}
-	remoteCfg.Build = BuildConfig{}
-	remoteCfg.Tasks = nil
+// BuildDaemonSpec 构造当前节点控制面守护进程所需的极简运行清单。
+func (c *Config) BuildDaemonSpec() DaemonSpec {
+	appDir := filepath.ToSlash(cmp.Or(c.Target.RemoteDir, "/var/www/"+c.App))
+	stateDir := filepath.ToSlash(cmp.Or(c.Target.StateDir, "/var/lib/laravel-deploy/"+c.App))
 
-	if len(c.Rollout) > 0 {
-		remoteCfg.Rollout = append([]RolloutStep(nil), c.Rollout...)
-	} else {
-		remoteCfg.Rollout = nil
+	names := make([]string, 0, len(c.Services))
+	for name := range c.Services {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	spec := DaemonSpec{
+		App:        c.App,
+		AppDir:     appDir,
+		StateDir:   stateDir,
+		SocketPath: SocketPath(c.App),
+		SharedDirs: append([]string(nil), c.SharedDirs...),
+		Migrate:    c.Migrate,
 	}
 
-	services := make(map[string]ServiceConfig, len(c.Services))
-	for name, svc := range c.Services {
-		services[name] = svc
+	for _, name := range names {
+		svc := c.Services[name]
+		switch svc.Mode {
+		case ModeWeb:
+			spec.Webs = append(spec.Webs, WebServiceSpec{
+				Name:            name,
+				Listen:          svc.Listen,
+				Replicas:        svc.Replicas,
+				HostEnv:         svc.HostEnv,
+				PortEnv:         svc.PortEnv,
+				HealthPath:      svc.HealthPath,
+				HealthTimeoutMs: svc.HealthTimeout.Std().Milliseconds(),
+				HealthIntvMs:    svc.HealthInterval.Std().Milliseconds(),
+				Streaming:       svc.IsStreaming(),
+				ShutdownMs:      svc.ShutdownTimeout.Std().Milliseconds(),
+			})
+		case ModeWorker:
+			spec.Workers = append(spec.Workers, WorkerSpec{
+				Name:       name,
+				Replicas:   svc.Replicas,
+				ShutdownMs: svc.ShutdownTimeout.Std().Milliseconds(),
+			})
+		case ModeSchedule:
+			spec.Schedules = append(spec.Schedules, name)
+		}
 	}
-	remoteCfg.Services = services
-
-	return yaml.Marshal(&remoteCfg)
+	return spec
 }
 
 func applyOverrides(services map[string]ServiceConfig, overrides map[string]ServiceOverride, scope string) error {
@@ -254,14 +245,8 @@ func applyOverrides(services map[string]ServiceConfig, overrides map[string]Serv
 		if !ok {
 			return fmt.Errorf("%s overrides unknown or unassigned service %q", scope, svcName)
 		}
-		if ov.Executable != nil {
-			svc.Executable = *ov.Executable
-		}
 		if len(ov.Command) > 0 {
 			svc.Command = append([]string(nil), ov.Command...)
-		}
-		if len(ov.RestartCommand) > 0 {
-			svc.RestartCommand = append([]string(nil), ov.RestartCommand...)
 		}
 		if ov.Replicas != nil {
 			svc.Replicas = *ov.Replicas
@@ -274,9 +259,6 @@ func applyOverrides(services map[string]ServiceConfig, overrides map[string]Serv
 		}
 		if ov.MemoryLimit != nil {
 			svc.MemoryLimit = *ov.MemoryLimit
-		}
-		if ov.MaxMemoryRestart != nil {
-			svc.MaxMemoryRestart = *ov.MaxMemoryRestart
 		}
 		if ov.CPUCores != nil {
 			svc.CPUCores = *ov.CPUCores

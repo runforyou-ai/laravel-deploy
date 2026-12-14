@@ -1,989 +1,283 @@
 package daemon
 
 import (
-	"bufio"
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
-	"io"
-	"net/http"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"testing"
-	"time"
-
-	"github.com/runforyou-ai/laravel-deploy/internal/config"
-	"github.com/runforyou-ai/laravel-deploy/internal/project"
-)
-
-const testFixtureSource = `package main
-
-import (
-	"context"
-	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
+	"testing"
 	"time"
+
+	"github.com/runforyou-ai/laravel-deploy/internal/config"
 )
 
-var (
-	ver      = "dev"
-	allocMu  sync.Mutex
-	retained [][]byte
-)
+type fakeSystemdCtrl struct {
+	mu          sync.Mutex
+	stateDir    string
+	activeUnits map[string]bool
+	webServers  map[string]*http.Server
+	startedLog  []string
+	stoppedLog  []string
+	failUnit    string
+}
 
-func main() {
-	if len(os.Args) < 2 {
-		runServe(nil)
-		return
-	}
-	cmd := os.Args[1]
-	if cmd == "php-cli" && len(os.Args) >= 4 && os.Args[2] == "artisan" {
-		cmd = os.Args[3]
-	}
-
-	switch cmd {
-	case "migrate":
-		if os.Getenv("FAIL_MIGRATE") == "1" {
-			fmt.Fprintln(os.Stderr, "migrate intentionally failed")
-			os.Exit(1)
-		}
-		if marker := os.Getenv("MIGRATE_MARKER"); marker != "" {
-			cwd, _ := os.Getwd()
-			line := fmt.Sprintf("%s|%s|%s\n", ver, cwd, os.Getenv("CUSTOM_SECRET"))
-			appendLine(marker, line)
-		}
-	case "queue:restart":
-		sigFile := os.Getenv("QUEUE_RESTART_FILE")
-		if sigFile == "" {
-			os.Exit(1)
-		}
-		token := strconv.FormatInt(time.Now().UnixNano(), 10)
-		_ = os.WriteFile(sigFile, []byte(token), 0o644)
-		appendLine(os.Getenv("ORDER_LOG"), fmt.Sprintf("QUEUE_RESTART %s", ver))
-	case "schedule:run":
-		appendLine(os.Getenv("SCHEDULE_LOG"), fmt.Sprintf("SCHED %s %d", ver, os.Getpid()))
-	case "serve", "octane:frankenphp":
-		runServe(os.Args[1:])
-	case "queue:work":
-		runQueueWork(os.Args[1:])
-	case "resident":
-		runResident()
-	default:
-		os.Exit(2)
+func newFakeSystemdCtrl(stateDir string) *fakeSystemdCtrl {
+	return &fakeSystemdCtrl{
+		stateDir:    stateDir,
+		activeUnits: make(map[string]bool),
+		webServers:  make(map[string]*http.Server),
 	}
 }
 
-func runServe(args []string) {
-	if os.Getenv("FAIL_BOOT") == "1" {
-		os.Exit(1)
+func (f *fakeSystemdCtrl) Start(_ context.Context, unit string) error {
+	f.mu.Lock()
+	f.startedLog = append(f.startedLog, unit)
+	if f.failUnit != "" && strings.Contains(unit, f.failUnit) {
+		f.mu.Unlock()
+		return fmt.Errorf("simulated start failure for %s", unit)
 	}
-	host := os.Getenv("SERVER_HOST")
-	port := os.Getenv("SERVER_PORT")
-	for _, a := range args {
-		if v, ok := strings.CutPrefix(a, "--host="); ok {
-			host = v
+	f.activeUnits[unit] = true
+	f.mu.Unlock()
+
+	if strings.Contains(unit, "-web-") {
+		instID := extractTemplateInstance(unit)
+		envRaw, err := os.ReadFile(filepath.Join(f.stateDir, "env", instID+".env"))
+		if err != nil {
+			return err
 		}
-		if v, ok := strings.CutPrefix(a, "--port="); ok {
-			port = v
-		}
-	}
-	if host == "" {
-		host = "127.0.0.1"
-	}
-	if port == "" {
-		port = "8080"
-	}
-
-	addr := net.JoinHostPort(host, port)
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	drainingCh := make(chan struct{})
-	var drainOnce sync.Once
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /up", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("ok"))
-	})
-	mux.HandleFunc("GET /args", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(strings.Join(os.Args[1:], ",")))
-	})
-	mux.HandleFunc("GET /version", func(w http.ResponseWriter, r *http.Request) {
-		asset, _ := os.ReadFile(filepath.Join("public", "asset.txt"))
-		sharedVal, _ := os.ReadFile(filepath.Join("storage", "persisted.txt"))
-		dotEnvVal, _ := os.ReadFile(".env")
-		codeVer, _ := os.ReadFile("VERSION")
-		effectiveVer := ver
-		if len(codeVer) > 0 {
-			effectiveVer = strings.TrimSpace(string(codeVer))
-		}
-		fmt.Fprintf(w, "%s|%d|%s|%s|%s|%s|%s|%s",
-			effectiveVer,
-			os.Getpid(),
-			os.Getenv("CUSTOM_SECRET"),
-			strings.TrimSpace(string(asset)),
-			strings.TrimSpace(string(sharedVal)),
-			strings.TrimSpace(string(dotEnvVal)),
-			os.Getenv("APP_BASE_PATH"),
-			os.Getenv("GOMAXPROCS"),
-		)
-	})
-	mux.HandleFunc("POST /persist", func(w http.ResponseWriter, r *http.Request) {
-		if err := os.WriteFile(filepath.Join("storage", "persisted.txt"), []byte("kept-across-releases"), 0o644); err != nil {
-			http.Error(w, err.Error(), 500)
-			return
-		}
-		_, _ = w.Write([]byte("saved"))
-	})
-	mux.HandleFunc("GET /sse", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		fmt.Fprintf(w, "data: start-%s-%d\n\n", ver, os.Getpid())
-		flusher.Flush()
-
-		select {
-		case <-drainingCh:
-			fmt.Fprintf(w, "data: drained-%s-%d\n\n", ver, os.Getpid())
-			flusher.Flush()
-		case <-time.After(10 * time.Second):
-		case <-r.Context().Done():
-		}
-	})
-	mux.HandleFunc("GET /alloc", func(w http.ResponseWriter, r *http.Request) {
-		mb, _ := strconv.Atoi(r.URL.Query().Get("mb"))
-		if mb <= 0 {
-			mb = 32
-		}
-		buf := make([]byte, mb*1024*1024)
-		for i := 0; i < len(buf); i += 4096 {
-			buf[i] = byte(i)
-		}
-		allocMu.Lock()
-		retained = append(retained, buf)
-		allocMu.Unlock()
-		fmt.Fprintf(w, "allocated %d MiB on pid %d", mb, os.Getpid())
-	})
-
-	srv := &http.Server{Addr: addr, Handler: mux}
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Serve(mustListen(addr)) }()
-
-	select {
-	case <-sigCh:
-		drainOnce.Do(func() { close(drainingCh) })
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-	case err := <-errCh:
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			os.Exit(1)
-		}
-	}
-}
-
-func runQueueWork(args []string) {
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-
-	logPath := os.Getenv("WORKER_LOG")
-	appendLine(logPath, fmt.Sprintf("START %s %d", ver, os.Getpid()))
-
-	sigFile := os.Getenv("QUEUE_RESTART_FILE")
-	initialToken := ""
-	if sigFile != "" {
-		b, _ := os.ReadFile(sigFile)
-		initialToken = strings.TrimSpace(string(b))
-	}
-
-	jobMs, _ := strconv.Atoi(os.Getenv("WORKER_JOB_MS"))
-	exitCleanAfterMs, _ := strconv.Atoi(os.Getenv("WORKER_EXIT_CLEAN_MS"))
-	started := time.Now()
-
-	ticker := time.NewTicker(40 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-sigCh:
-			time.Sleep(100 * time.Millisecond)
-			appendLine(logPath, fmt.Sprintf("DRAINED %s %d", ver, os.Getpid()))
-			return
-		case <-ticker.C:
-			if exitCleanAfterMs > 0 && time.Since(started) >= time.Duration(exitCleanAfterMs)*time.Millisecond {
-				appendLine(logPath, fmt.Sprintf("MAXJOBS %s %d", ver, os.Getpid()))
-				return
+		var port int
+		for _, line := range strings.Split(string(envRaw), "\n") {
+			if v, ok := strings.CutPrefix(line, "SERVER_PORT="); ok {
+				port, _ = strconv.Atoi(strings.TrimSpace(v))
 			}
-			if sigFile != "" {
-				b, err := os.ReadFile(sigFile)
-				if err == nil && strings.TrimSpace(string(b)) != initialToken {
-					// 模拟旧进程跑完当前正在执行的 Job 后自然退出（退出码 0）。
-					if jobMs > 0 {
-						time.Sleep(time.Duration(jobMs) * time.Millisecond)
-					}
-					appendLine(logPath, fmt.Sprintf("RETIRED %s %d", ver, os.Getpid()))
+		}
+		relDir, _ := os.Readlink(filepath.Join(f.stateDir, "links", instID))
+		versionTag, _ := os.ReadFile(filepath.Join(relDir, "app"))
+
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			return err
+		}
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/up" {
+					w.WriteHeader(http.StatusOK)
 					return
 				}
-			}
+				_, _ = w.Write(versionTag)
+			}),
+		}
+		go srv.Serve(ln)
+
+		f.mu.Lock()
+		f.webServers[unit] = srv
+		f.mu.Unlock()
+	}
+	return nil
+}
+
+func (f *fakeSystemdCtrl) Stop(_ context.Context, unit string) error {
+	f.mu.Lock()
+	f.stoppedLog = append(f.stoppedLog, unit)
+	delete(f.activeUnits, unit)
+	srv := f.webServers[unit]
+	delete(f.webServers, unit)
+	f.mu.Unlock()
+	if srv != nil {
+		_ = srv.Close()
+	}
+	return nil
+}
+
+func (f *fakeSystemdCtrl) IsActive(_ context.Context, unit string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.activeUnits[unit]
+}
+
+func (f *fakeSystemdCtrl) MainPID(_ context.Context, unit string) int {
+	if f.IsActive(context.Background(), unit) {
+		return 12345
+	}
+	return 0
+}
+
+func (f *fakeSystemdCtrl) ListActive(_ context.Context, _ string) ([]string, error) {
+	return nil, nil
+}
+
+func (f *fakeSystemdCtrl) TimerStatus(_ context.Context, _ string) (bool, string, string) {
+	return true, "2026-12-15 01:01:00", "2026-12-15 01:00:00"
+}
+
+func (f *fakeSystemdCtrl) UnitLogs(_ context.Context, unit string, _ int64) (string, error) {
+	return "ok from " + unit + "\n", nil
+}
+
+func extractTemplateInstance(unit string) string {
+	_, rest, ok := strings.Cut(unit, "@")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSuffix(rest, ".service")
+}
+
+func makeTestTarGz(t *testing.T, appContent string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	files := map[string]string{
+		"app":                        appContent,
+		"public/build/manifest.json": `{"v":"` + appContent + `"}`,
+	}
+	for name, content := range files {
+		mode := int64(0o640)
+		if name == "app" {
+			mode = 0o750
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: mode, Size: int64(len(content)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(content)); err != nil {
+			t.Fatal(err)
 		}
 	}
+	_ = tw.Close()
+	_ = gzw.Close()
+	return buf.Bytes()
 }
 
-func runResident() {
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-
-	logPath := os.Getenv("RESIDENT_LOG")
-	appendLine(logPath, fmt.Sprintf("START %s %d", ver, os.Getpid()))
-	<-sigCh
-	time.Sleep(200 * time.Millisecond)
-	appendLine(logPath, fmt.Sprintf("STOP %s %d", ver, os.Getpid()))
-}
-
-func mustListen(addr string) net.Listener {
-	ln, err := net.Listen("tcp", addr)
+func TestDaemonUnixSocketZeroDowntimeLifecycle(t *testing.T) {
+	tmp := t.TempDir()
+	appDir := filepath.Join(tmp, "app")
+	stateDir := filepath.Join(tmp, "state")
+	sockDir, err := os.MkdirTemp("/tmp", "ld-sock-*")
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	return ln
-}
-
-func appendLine(path, line string) {
-	if path == "" {
-		return
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return
-	}
-	_, _ = f.WriteString(strings.TrimRight(line, "\n") + "\n")
-	_ = f.Close()
-}
-`
-
-func prepareFixtureSource(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module fixtureapp\n\ngo 1.22\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(testFixtureSource), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return dir
-}
-
-func buildFixtureBinary(t *testing.T, srcDir, outPath, version string) {
-	t.Helper()
-	cmd := exec.Command("go", "build", "-ldflags", "-X main.ver="+version, "-o", outPath, ".")
-	cmd.Dir = srcDir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build fixture %s failed: %v\n%s", version, err, out)
-	}
-}
-
-func buildFixturePackage(t *testing.T, srcDir, outPkg, version, gitHash, assetText string) project.PackageMeta {
-	t.Helper()
-	binDir := t.TempDir()
-	binPath := filepath.Join(binDir, "app")
-	buildFixtureBinary(t, srcDir, binPath, version)
-
-	stageDir := t.TempDir()
-	pubDir := filepath.Join(stageDir, "public")
-	if err := os.MkdirAll(pubDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(pubDir, "asset.txt"), []byte(assetText), 0o644); err != nil {
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "c.sock")
+	if err := os.MkdirAll(filepath.Join(appDir, "storage"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 
-	meta, err := project.Pack(project.PackOptions{
-		App:        "fixture",
-		Version:    version,
-		GitHash:    gitHash,
-		OS:         runtime.GOOS,
-		Arch:       runtime.GOARCH,
-		BaseDir:    stageDir,
-		BinaryPath: binPath,
-		BinaryName: "app",
-		Include:    []string{"public"},
-		OutputPath: outPkg,
-	})
-	if err != nil {
-		t.Fatalf("pack fixture %s failed: %v", version, err)
-	}
-	return meta
-}
-
-func TestDaemonEndToEndGoCustomRolloutAndZeroDowntime(t *testing.T) {
-	srcDir := prepareFixtureSource(t)
-	rootDir := t.TempDir()
-
-	pkgPath := filepath.Join(rootDir, "fixture.pkg")
-	appDir := filepath.Join(rootDir, "www")
-	stateDir := filepath.Join(rootDir, "state")
-	envPath := filepath.Join(appDir, ".env")
-	migrateMarker := filepath.Join(rootDir, "migrate.log")
-	workerLog := filepath.Join(rootDir, "worker.log")
-	residentLog := filepath.Join(rootDir, "resident.log")
-
-	if err := os.MkdirAll(appDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(envPath, []byte("CUSTOM_SECRET=prod-secret-42\n"), 0o644); err != nil {
-		t.Fatal(err)
+	spec := config.DaemonSpec{
+		App:        "demo",
+		AppDir:     appDir,
+		StateDir:   stateDir,
+		SocketPath: sockPath,
+		SharedDirs: []string{"storage"},
+		Migrate:    true,
+		Webs: []config.WebServiceSpec{{
+			Name:            "web",
+			Listen:          "127.0.0.1:0",
+			Replicas:        1,
+			HostEnv:         "SERVER_HOST",
+			PortEnv:         "SERVER_PORT",
+			HealthPath:      "/up",
+			HealthTimeoutMs: 5000,
+			HealthIntvMs:    50,
+			Streaming:       true,
+			ShutdownMs:      2000,
+		}},
+		Workers:   []config.WorkerSpec{{Name: "queue", Replicas: 1, ShutdownMs: 2000}},
+		Schedules: []string{"schedule"},
 	}
 
-	v1Meta := buildFixturePackage(t, srcDir, pkgPath, "v1", "1111111", "asset-v1")
+	ctrl := newFakeSystemdCtrl(stateDir)
+	d := New(spec, ctrl)
 
-	cfg := &config.Config{
-		App:                 "fixture",
-		Runtime:             config.RuntimeGo,
-		Source:              config.SourcePackage,
-		Executable:          "app",
-		PackagePath:         pkgPath,
-		AppDir:              appDir,
-		StateDir:            stateDir,
-		EnvFile:             envPath,
-		SharedDirs:          []string{"storage"},
-		MaxDraining:         3,
-		MemoryCheckInterval: config.Duration(10 * time.Second),
-		ConfigDir:           rootDir,
-		Rollout: []config.RolloutStep{
-			{Run: []string{"migrate"}},
-			{Mode: config.ModeWeb},
-			{Service: "worker"},
-			{Service: "bot"},
-		},
-		Services: map[string]config.ServiceConfig{
-			"web": {
-				Mode:            config.ModeWeb,
-				Command:         []string{"serve"},
-				Replicas:        1,
-				Listen:          "127.0.0.1:0",
-				PortEnv:         "SERVER_PORT",
-				HostEnv:         "SERVER_HOST",
-				HealthPath:      "/up",
-				HealthTimeout:   config.Duration(10 * time.Second),
-				HealthInterval:  config.Duration(50 * time.Millisecond),
-				ShutdownTimeout: config.Duration(10 * time.Second),
-				MemoryLimit:     config.ByteSize(256 * 1024 * 1024),
-				CPUCores:        2,
-				Env: map[string]string{
-					"MIGRATE_MARKER": migrateMarker,
-				},
-			},
-			"worker": {
-				Mode:            config.ModeWorker,
-				Command:         []string{"queue:work"},
-				Replicas:        1,
-				MinReady:        config.Duration(250 * time.Millisecond),
-				ShutdownTimeout: config.Duration(5 * time.Second),
-				Env: map[string]string{
-					"WORKER_LOG": workerLog,
-				},
-			},
-			"bot": {
-				Mode:            config.ModeWorker,
-				Command:         []string{"resident"},
-				Replicas:        1,
-				MinReady:        config.Duration(200 * time.Millisecond),
-				ShutdownTimeout: config.Duration(5 * time.Second),
-				Env: map[string]string{
-					"RESIDENT_LOG": residentLog,
-				},
-			},
-		},
-	}
-	t.Setenv("MIGRATE_MARKER", migrateMarker)
-
-	d := New(cfg)
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	runErrCh := make(chan error, 1)
-	go func() { runErrCh <- d.Run(ctx) }()
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- d.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-runErr
+	}()
 
 	select {
 	case <-d.Ready():
-	case err := <-runErrCh:
-		t.Fatalf("daemon exited early: %v", err)
-	case <-time.After(15 * time.Second):
-		t.Fatal("daemon ready timeout")
+	case err := <-runErr:
+		t.Fatalf("daemon exited before ready: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon failed to become ready")
 	}
 
-	webURL := "http://" + d.WebListenAddr("web")
-	client, err := NewClient(cfg.AdminFile())
-	if err != nil {
-		t.Fatalf("NewClient failed: %v", err)
+	client := NewClient(sockPath)
+
+	// 推送并拉取 .env，验证权限为 0600。
+	if err := client.PushEnv(ctx, strings.NewReader("APP_KEY=secret\n")); err != nil {
+		t.Fatalf("PushEnv failed: %v", err)
+	}
+	envData, err := client.PullEnv(ctx)
+	if err != nil || string(envData) != "APP_KEY=secret\n" {
+		t.Fatalf("PullEnv = (%q, %v)", string(envData), err)
+	}
+	envInfo, err := os.Stat(filepath.Join(stateDir, "env", "app.env"))
+	if err != nil || envInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected app.env mode 0600, got %v err=%v", envInfo, err)
 	}
 
-	pResp, err := http.Post(webURL+"/persist", "text/plain", nil)
-	if err != nil || pResp.StatusCode != 200 {
-		t.Fatalf("persist failed: err=%v resp=%v", err, pResp)
+	// 首次部署 v1。
+	resp1, err := client.DeployStream(ctx, "rel-v1", true, bytes.NewReader(makeTestTarGz(t, "v1")))
+	if err != nil || resp1.ReleaseID != "rel-v1" {
+		t.Fatalf("deploy v1 failed: resp=%+v err=%v", resp1, err)
 	}
-	_ = pResp.Body.Close()
-
-	resp, err := http.Get(webURL + "/version")
-	if err != nil {
-		t.Fatal(err)
-	}
-	bodyBytes, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	parts := strings.Split(string(bodyBytes), "|")
-	if len(parts) != 8 || parts[0] != "v1" || parts[2] != "prod-secret-42" || parts[3] != "asset-v1" || parts[4] != "kept-across-releases" || parts[6] != "" || parts[7] != "2" {
-		t.Fatalf("unexpected v1 /version response: %q", bodyBytes)
+	if got := httpGetBody(t, "http://"+d.WebListenAddr("web")+"/"); got != "v1" {
+		t.Fatalf("expected v1 body, got %q", got)
 	}
 
-	pubTarget1, err := os.Readlink(filepath.Join(appDir, "public"))
-	if err != nil || pubTarget1 != filepath.Join(cfg.ReleasesDir(), v1Meta.ReleaseID, "public") {
-		t.Fatalf("unexpected public link for v1: %q err=%v", pubTarget1, err)
+	// 验证 exec 沙箱命令通过控制面执行并返回输出。
+	execResp, err := client.Exec(ctx, []string{"route:list"})
+	if err != nil || !strings.Contains(execResp.Output, "demo-exec@") {
+		t.Fatalf("Exec failed: resp=%+v err=%v", execResp, err)
 	}
 
-	// 建立跨版本 SSE 长连接，同时压测热切换到 v2。
-	sseResp, err := http.Get(webURL + "/sse")
-	if err != nil {
-		t.Fatal(err)
+	// 二次零停机升级 v2，旧 v1 排空后自动清理目录。
+	resp2, err := client.DeployStream(ctx, "rel-v2", true, bytes.NewReader(makeTestTarGz(t, "v2")))
+	if err != nil || resp2.ReleaseID != "rel-v2" {
+		t.Fatalf("deploy v2 failed: resp=%+v err=%v", resp2, err)
 	}
-	defer sseResp.Body.Close()
-	sseReader := bufio.NewReader(sseResp.Body)
-	firstLine, err := sseReader.ReadString('\n')
-	if err != nil || !strings.Contains(firstLine, "start-v1-") {
-		t.Fatalf("expected SSE start-v1, got %q err=%v", firstLine, err)
+	if got := httpGetBody(t, "http://"+d.WebListenAddr("web")+"/"); got != "v2" {
+		t.Fatalf("expected v2 body after swap, got %q", got)
 	}
 
-	var stopLoad atomic.Bool
-	var loadFail atomic.Int64
-	var loadWG sync.WaitGroup
-	httpClient := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 16}, Timeout: 3 * time.Second}
-	for range 4 {
-		loadWG.Add(1)
-		go func() {
-			defer loadWG.Done()
-			for !stopLoad.Load() {
-				r, err := httpClient.Get(webURL + "/version")
-				if err != nil {
-					loadFail.Add(1)
-					continue
-				}
-				b, err := io.ReadAll(r.Body)
-				_ = r.Body.Close()
-				if err != nil || r.StatusCode != 200 || (!strings.HasPrefix(string(b), "v1|") && !strings.HasPrefix(string(b), "v2|")) {
-					loadFail.Add(1)
-				}
-			}
-		}()
-	}
-
-	v2Meta := buildFixturePackage(t, srcDir, pkgPath, "v2", "2222222", "asset-v2")
-	reloadResp, err := client.Reload(ctx, ReloadRequest{})
-	if err != nil {
-		t.Fatalf("Reload to v2 failed: %v", err)
-	}
-	if reloadResp.ReleaseID != v2Meta.ReleaseID {
-		t.Fatalf("unexpected release_id after reload: %s != %s", reloadResp.ReleaseID, v2Meta.ReleaseID)
-	}
-
-	resp2, err := http.Get(webURL + "/version")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body2, _ := io.ReadAll(resp2.Body)
-	_ = resp2.Body.Close()
-	if !strings.HasPrefix(string(body2), "v2|") || !strings.Contains(string(body2), "|asset-v2|kept-across-releases|") {
-		t.Fatalf("expected v2 with persisted storage after reload, got %q", body2)
-	}
-
-	restSSE, err := io.ReadAll(sseReader)
-	if err != nil || !strings.Contains(string(restSSE), "drained-v1-") {
-		t.Fatalf("expected SSE drained-v1 chunk after swap, got %q err=%v", restSSE, err)
-	}
-
-	stopLoad.Store(true)
-	loadWG.Wait()
-	if loadFail.Load() != 0 {
-		t.Fatalf("expected 0 failed requests during reload, got %d", loadFail.Load())
-	}
-
-	// 验证排空结束后 v1 旧版本目录已被自动删除，且 public 软链原子切换至 v2。
-	pubTarget2, err := os.Readlink(filepath.Join(appDir, "public"))
-	if err != nil || pubTarget2 != filepath.Join(cfg.ReleasesDir(), v2Meta.ReleaseID, "public") {
-		t.Fatalf("unexpected public link for v2: %q err=%v", pubTarget2, err)
-	}
-	pruneDeadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Stat(filepath.Join(cfg.ReleasesDir(), v1Meta.ReleaseID)); os.IsNotExist(err) {
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(filepath.Join(stateDir, "releases", "rel-v1")); os.IsNotExist(err) {
 			break
 		}
-		if time.Now().After(pruneDeadline) {
-			t.Fatalf("expected v1 release dir %s to be deleted after drain", v1Meta.ReleaseID)
-		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 	}
-
-	// 验证坏包 rollout run (migrate) 失败时保留线上 v2。
-	t.Setenv("FAIL_MIGRATE", "1")
-	_ = buildFixturePackage(t, srcDir, pkgPath, "v3-bad", "3333333", "asset-v3")
-	if _, err := client.Reload(ctx, ReloadRequest{}); err == nil {
-		t.Fatal("expected Reload with failing migrate step to return error")
-	}
-	t.Setenv("FAIL_MIGRATE", "")
-
-	stAfterBad, err := client.Status(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stAfterBad.CurrentReleaseID != v2Meta.ReleaseID {
-		t.Fatalf("bad deploy mutated current release: %s", stAfterBad.CurrentReleaseID)
-	}
-
-	// 验证独立常驻进程严格按先优雅停旧再拉新顺序执行。
-	waitForContent(t, residentLog, "START v2 ", 3*time.Second)
-	sLogBytes, err := os.ReadFile(residentLog)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sLines := strings.Split(strings.TrimSpace(string(sLogBytes)), "\n")
-	if len(sLines) < 3 || !strings.HasPrefix(sLines[0], "START v1 ") || !strings.HasPrefix(sLines[1], "STOP v1 ") || !strings.HasPrefix(sLines[2], "START v2 ") {
-		t.Fatalf("worker resident did not enforce stop-before-start order:\n%s", string(sLogBytes))
-	}
-
-	// 验证崩溃自愈。
-	oldPID := stAfterBad.Services["web"].Instances[0].PID
-	proc, err := os.FindProcess(oldPID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := proc.Kill(); err != nil {
-		t.Fatal(err)
-	}
-	var recoveredPID int
-	recoverDeadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(recoverDeadline) {
-		st, err := client.Status(ctx)
-		if err == nil && len(st.Services["web"].Instances) == 1 && st.Services["web"].Instances[0].PID != oldPID {
-			recoveredPID = st.Services["web"].Instances[0].PID
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if recoveredPID == 0 {
-		t.Fatal("web process was not recovered after kill")
-	}
-
-	// 验证 Exec 透传子命令。
-	marker2 := filepath.Join(rootDir, "exec-migrate.log")
-	t.Setenv("MIGRATE_MARKER", marker2)
-	if err := Exec(ctx, cfg, []string{"migrate"}); err != nil {
-		t.Fatalf("Exec failed: %v", err)
-	}
-	execOut, err := os.ReadFile(marker2)
-	if err != nil || !strings.HasPrefix(string(execOut), "v2|") {
-		t.Fatalf("unexpected Exec output: %q err=%v", execOut, err)
-	}
-
-	cancel()
-	if err := <-runErrCh; err != nil {
-		t.Fatalf("daemon Run returned error on shutdown: %v", err)
-	}
-}
-
-func TestDaemonParallelWorkersAndQueueRestartCommand(t *testing.T) {
-	srcDir := prepareFixtureSource(t)
-	rootDir := t.TempDir()
-	pkgPath := filepath.Join(rootDir, "fixture.pkg")
-	restartSigFile := filepath.Join(rootDir, "queue-restart.token")
-	workerLog := filepath.Join(rootDir, "workers.log")
-	orderLog := filepath.Join(rootDir, "order.log")
-
-	buildFixturePackage(t, srcDir, pkgPath, "v1", "w111111", "asset-w1")
-
-	cfg := &config.Config{
-		App:                 "fixture-workers",
-		Runtime:             config.RuntimeGo,
-		Source:              config.SourcePackage,
-		Executable:          "app",
-		PackagePath:         pkgPath,
-		AppDir:              filepath.Join(rootDir, "www"),
-		StateDir:            filepath.Join(rootDir, "state"),
-		MaxDraining:         10,
-		MemoryCheckInterval: config.Duration(10 * time.Second),
-		ConfigDir:           rootDir,
-		Services: map[string]config.ServiceConfig{
-			"queue-high": {
-				Mode:            config.ModeWorker,
-				Command:         []string{"queue:work", "--queue=high"},
-				RestartCommand:  []string{"queue:restart"},
-				Replicas:        4,
-				MinReady:        config.Duration(400 * time.Millisecond),
-				ShutdownTimeout: config.Duration(5 * time.Second),
-				Env: map[string]string{
-					"QUEUE_RESTART_FILE": restartSigFile,
-					"WORKER_LOG":         workerLog,
-					"WORKER_JOB_MS":      "120",
-					"ORDER_LOG":          orderLog,
-				},
-			},
-			"queue-default": {
-				Mode:            config.ModeWorker,
-				Command:         []string{"queue:work", "--queue=default"},
-				RestartCommand:  []string{"queue:restart"},
-				Replicas:        1,
-				MinReady:        config.Duration(400 * time.Millisecond),
-				ShutdownTimeout: config.Duration(5 * time.Second),
-				Env: map[string]string{
-					"QUEUE_RESTART_FILE": restartSigFile,
-					"WORKER_LOG":         workerLog,
-					"WORKER_JOB_MS":      "120",
-					"ORDER_LOG":          orderLog,
-				},
-			},
-		},
-	}
-	t.Setenv("QUEUE_RESTART_FILE", restartSigFile)
-	t.Setenv("ORDER_LOG", orderLog)
-
-	d := New(cfg)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	bootStart := time.Now()
-	runErrCh := make(chan error, 1)
-	go func() { runErrCh <- d.Run(ctx) }()
-	<-d.Ready()
-	bootElapsed := time.Since(bootStart)
-	// 验证 5 个副本并行完成 min_ready（400ms）。
-	if bootElapsed > 1800*time.Millisecond {
-		t.Fatalf("expected parallel worker startup within 1.8s, took %v", bootElapsed)
-	}
-
-	client, err := NewClient(cfg.AdminFile())
-	if err != nil {
-		t.Fatal(err)
-	}
-	st1, err := client.Status(ctx)
-	if err != nil || len(st1.Services["queue-high"].Instances) != 4 || len(st1.Services["queue-default"].Instances) != 1 {
-		t.Fatalf("unexpected initial worker counts: %+v err=%v", st1.Services, err)
-	}
-
-	buildFixturePackage(t, srcDir, pkgPath, "v2", "w222222", "asset-w2")
-	if _, err := client.Reload(ctx, ReloadRequest{}); err != nil {
-		t.Fatalf("Reload with queue:restart failed: %v", err)
-	}
-
-	// 验证共享相同 restart_command 时只执行了 1 次。
-	orderBytes, err := os.ReadFile(orderLog)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cnt := strings.Count(string(orderBytes), "QUEUE_RESTART v2"); cnt != 1 {
-		t.Fatalf("expected deduplicated QUEUE_RESTART v2 once, got %d:\n%s", cnt, orderBytes)
-	}
-
-	// Reload 返回时 5 个 v1 实例应已全部优雅退出并被 5 个活跃 v2 实例接替。
-	st2, err := client.Status(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v2Count := 0
-	for _, inst := range st2.Services["queue-high"].Instances {
-		if strings.HasPrefix(inst.ReleaseID, "w222222-") && inst.State == "active" {
-			v2Count++
-		}
-	}
-	for _, inst := range st2.Services["queue-default"].Instances {
-		if strings.HasPrefix(inst.ReleaseID, "w222222-") && inst.State == "active" {
-			v2Count++
-		}
-	}
-	if v2Count != 5 || st2.DrainingCount != 0 {
-		t.Fatalf("expected 5 active v2 workers with draining=0 immediately after Reload, got v2=%d draining=%d services=%+v", v2Count, st2.DrainingCount, st2.Services)
-	}
-
-	rawWorkerLogBytes, err := os.ReadFile(workerLog)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rawWorkerLog := string(rawWorkerLogBytes)
-	lastRetired := strings.LastIndex(rawWorkerLog, "RETIRED v1 ")
-	firstNewStart := strings.Index(rawWorkerLog, "START v2 ")
-	if lastRetired < 0 || firstNewStart < 0 || lastRetired > firstNewStart {
-		t.Fatalf("expected all RETIRED v1 before START v2:\n%s", rawWorkerLog)
-	}
-
-	cancel()
-	if err := <-runErrCh; err != nil {
-		t.Fatalf("daemon shutdown error: %v", err)
-	}
-}
-
-func TestDaemonPHPOctaneGitSourceAndSchedule(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-
-	srcDir := prepareFixtureSource(t)
-	runtimeDir := t.TempDir()
-	frankenphpBin := filepath.Join(runtimeDir, "frankenphp")
-	buildFixtureBinary(t, srcDir, frankenphpBin, "runtime-1")
-
-	originGit := t.TempDir()
-	runGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = originGit
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, out)
-		}
-	}
-	runGit("init", "-b", "main")
-	runGit("config", "user.email", "test@example.com")
-	runGit("config", "user.name", "Test")
-	if err := os.WriteFile(filepath.Join(originGit, "VERSION"), []byte("php-v1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(originGit, "public"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(originGit, "public", "asset.txt"), []byte("php-asset-v1"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGit("add", ".")
-	runGit("commit", "-m", "php v1")
-
-	rootDir := t.TempDir()
-	envPath := filepath.Join(rootDir, "shop.env")
-	schedLog := filepath.Join(rootDir, "sched.log")
-	if err := os.WriteFile(envPath, []byte("APP_ENV=production\nCUSTOM_SECRET=php-secret\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	symlinkTrue := true
-	cfg := &config.Config{
-		App:                 "shop",
-		Runtime:             config.RuntimePHP,
-		Source:              config.SourceGit,
-		Executable:          frankenphpBin,
-		AppDir:              filepath.Join(rootDir, "www"),
-		StateDir:            filepath.Join(rootDir, "state"),
-		EnvFile:             envPath,
-		SharedDirs:          []string{"storage"},
-		SymlinkEnv:          &symlinkTrue,
-		MaxDraining:         3,
-		MemoryCheckInterval: config.Duration(10 * time.Second),
-		ConfigDir:           rootDir,
-		Git: config.GitSourceConfig{
-			URL:           originGit,
-			Branch:        "main",
-			BuildCommands: []string{"echo composer_done > vendor.ok"},
-		},
-		Services: map[string]config.ServiceConfig{
-			"web": {
-				Mode:            config.ModeWeb,
-				Command:         []string{"php-cli", "artisan", "octane:frankenphp", "--host={{host}}", "--port={{port}}"},
-				Replicas:        1,
-				Listen:          "127.0.0.1:0",
-				PortEnv:         "SERVER_PORT",
-				HostEnv:         "SERVER_HOST",
-				HealthPath:      "/up",
-				HealthTimeout:   config.Duration(10 * time.Second),
-				HealthInterval:  config.Duration(50 * time.Millisecond),
-				ShutdownTimeout: config.Duration(5 * time.Second),
-			},
-			"schedule": {
-				Mode:            config.ModeSchedule,
-				Command:         []string{"php-cli", "artisan", "schedule:run"},
-				Replicas:        1,
-				ShutdownTimeout: config.Duration(5 * time.Second),
-				Env: map[string]string{
-					"SCHEDULE_LOG": schedLog,
-				},
-			},
-		},
-	}
-
-	d := New(cfg)
-	d.SetScheduleTickFuncForTest(func(now time.Time) time.Time {
-		return now.Add(120 * time.Millisecond)
-	})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	runErrCh := make(chan error, 1)
-	go func() { runErrCh <- d.Run(ctx) }()
-	<-d.Ready()
-
-	client, err := NewClient(cfg.AdminFile())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	rel1, err := client.Reload(ctx, ReloadRequest{})
-	if err != nil {
-		t.Fatalf("git reload v1 failed: %v", err)
-	}
-
-	webURL := "http://" + d.WebListenAddr("web")
-	resp1, err := http.Get(webURL + "/version")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b1, _ := io.ReadAll(resp1.Body)
-	_ = resp1.Body.Close()
-	parts1 := strings.Split(string(b1), "|")
-	if len(parts1) != 8 || parts1[0] != "php-v1" || !strings.Contains(parts1[5], "APP_ENV=production") {
-		t.Fatalf("unexpected php-v1 /version: %q", b1)
-	}
-	pid1 := parts1[1]
-
-	waitForContent(t, schedLog, "SCHED runtime-1 ", 3*time.Second)
-
-	if err := os.WriteFile(filepath.Join(originGit, "VERSION"), []byte("php-v2\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGit("add", ".")
-	runGit("commit", "-m", "php v2")
-
-	rel2, err := client.Reload(ctx, ReloadRequest{})
-	if err != nil {
-		t.Fatalf("git reload v2 failed: %v", err)
-	}
-	if rel2.ReleaseID == rel1.ReleaseID {
-		t.Fatalf("expected new release id, got %s", rel2.ReleaseID)
-	}
-
-	resp2, err := http.Get(webURL + "/version")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b2, _ := io.ReadAll(resp2.Body)
-	_ = resp2.Body.Close()
-	parts2 := strings.Split(string(b2), "|")
-	if parts2[0] != "php-v2" || parts2[1] == "" || parts2[1] == pid1 {
-		t.Fatalf("expected php-v2 on new pid, got %q (pid1=%s)", b2, pid1)
+	if _, err := os.Stat(filepath.Join(stateDir, "releases", "rel-v1")); !os.IsNotExist(err) {
+		t.Fatal("expected obsolete release rel-v1 to be removed after drain")
 	}
 
 	st, err := client.Status(ctx)
-	if err != nil || st.Services["schedule"].Schedule == nil || st.Services["schedule"].Schedule.LastRunAt == "" {
-		t.Fatalf("expected schedule status populated, got %+v err=%v", st.Services["schedule"], err)
-	}
-
-	cancel()
-	if err := <-runErrCh; err != nil {
-		t.Fatalf("daemon shutdown error: %v", err)
+	if err != nil || st.CurrentReleaseID != "rel-v2" || st.Services["schedule"].Schedule == nil || !st.Services["schedule"].Schedule.Active {
+		t.Fatalf("unexpected status: st=%+v err=%v", st, err)
 	}
 }
 
-func TestDaemonRSSAutoZeroDowntimeRotation(t *testing.T) {
-	srcDir := prepareFixtureSource(t)
-	rootDir := t.TempDir()
-	pkgPath := filepath.Join(rootDir, "fixture.pkg")
-	buildFixturePackage(t, srcDir, pkgPath, "v1", "rss1111", "asset-rss")
-
-	cfg := &config.Config{
-		App:                 "fixture-rss",
-		Runtime:             config.RuntimeGo,
-		Source:              config.SourcePackage,
-		Executable:          "app",
-		PackagePath:         pkgPath,
-		AppDir:              filepath.Join(rootDir, "www"),
-		StateDir:            filepath.Join(rootDir, "state"),
-		MaxDraining:         3,
-		MemoryCheckInterval: config.Duration(150 * time.Millisecond),
-		ConfigDir:           rootDir,
-		Services: map[string]config.ServiceConfig{
-			"web": {
-				Mode:             config.ModeWeb,
-				Command:          nil, // 验证空 command 时按空参数列表启动。
-				Replicas:         1,
-				Listen:           "127.0.0.1:0",
-				PortEnv:          "SERVER_PORT",
-				HostEnv:          "SERVER_HOST",
-				HealthPath:       "/up",
-				HealthTimeout:    config.Duration(10 * time.Second),
-				HealthInterval:   config.Duration(50 * time.Millisecond),
-				ShutdownTimeout:  config.Duration(5 * time.Second),
-				MaxMemoryRestart: config.ByteSize(32 * 1024 * 1024),
-			},
-		},
-	}
-
-	d := New(cfg)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	runErrCh := make(chan error, 1)
-	go func() { runErrCh <- d.Run(ctx) }()
-	<-d.Ready()
-
-	webURL := "http://" + d.WebListenAddr("web")
-	argsResp, err := http.Get(webURL + "/args")
-	if err != nil {
-		t.Fatal(err)
-	}
-	argsBody, _ := io.ReadAll(argsResp.Body)
-	_ = argsResp.Body.Close()
-	if string(argsBody) != "" {
-		t.Fatalf("expected empty args when command omitted, got %q", argsBody)
-	}
-
-	client, err := NewClient(cfg.AdminFile())
-	if err != nil {
-		t.Fatal(err)
-	}
-	stBefore, err := client.Status(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	initialPID := stBefore.Services["web"].Instances[0].PID
-
-	allocResp, err := http.Get(webURL + "/alloc?mb=48")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = allocResp.Body.Close()
-
-	var rotatedPID int
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
-		st, err := client.Status(ctx)
-		if err == nil && len(st.Services["web"].Instances) == 1 && st.Services["web"].Instances[0].PID != initialPID {
-			rotatedPID = st.Services["web"].Instances[0].PID
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if rotatedPID == 0 {
-		t.Fatal("expected RSS monitor to zero-downtime rotate web instance")
-	}
-
-	cancel()
-	if err := <-runErrCh; err != nil {
-		t.Fatalf("daemon shutdown error: %v", err)
-	}
-}
-
-func waitForContent(t *testing.T, path, substr string, timeout time.Duration) {
+func httpGetBody(t *testing.T, url string) string {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		raw, err := os.ReadFile(path)
-		if err == nil && strings.Contains(string(raw), substr) {
-			return
-		}
-		time.Sleep(40 * time.Millisecond)
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatalf("GET %s failed: %v", url, err)
 	}
-	raw, _ := os.ReadFile(path)
-	t.Fatalf("timed out waiting for %q in %s, got:\n%s", substr, path, string(raw))
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return string(b)
 }
