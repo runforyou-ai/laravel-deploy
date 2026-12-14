@@ -1,4 +1,4 @@
-package rollout
+package proxy
 
 import (
 	"context"
@@ -31,7 +31,7 @@ func isDialError(err error) bool {
 	return errors.As(err, &opErr) && opErr.Op == "dial"
 }
 
-// BufferPool 为 httputil.ReverseProxy 提供可复用的 32KB 字节切片缓冲池。
+// BufferPool 为 httputil.ReverseProxy 提供可复用的 32KB 缓冲池。
 type BufferPool struct {
 	pool sync.Pool
 }
@@ -62,7 +62,7 @@ func (p *BufferPool) Put(b []byte) {
 	p.pool.Put(&b)
 }
 
-// Backend 表示一个指向本机后端实例的反向代理目标及活跃请求计数器。
+// Backend 表示指向本机单个 web 实例的反向代理目标及在途连接计数器。
 type Backend struct {
 	ID        string
 	Addr      string
@@ -73,11 +73,11 @@ type Backend struct {
 	inFlight atomic.Int64
 }
 
-// NewBackend 创建指向本机 HTTP 后端实例的反向代理目标。
+// NewBackend 创建指向本机 HTTP 实例的反向代理目标，streaming=true 时立即刷出 SSE 流式响应。
 func NewBackend(id, addr string, streaming bool, pool *BufferPool) (*Backend, error) {
 	targetURL, err := url.Parse("http://" + addr)
 	if err != nil {
-		return nil, fmt.Errorf("rollout: invalid backend addr %q: %w", addr, err)
+		return nil, fmt.Errorf("proxy: invalid backend addr %q: %w", addr, err)
 	}
 
 	transport := &http.Transport{
@@ -129,14 +129,14 @@ func NewBackend(id, addr string, streaming bool, pool *BufferPool) (*Backend, er
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, proxyErr error) {
 			if errors.Is(proxyErr, context.Canceled) {
-				slog.Debug("rollout: client canceled request", "backend", id, "path", r.URL.Path)
+				slog.Debug("proxy: client canceled request", "backend", id, "path", r.URL.Path)
 				return
 			}
 			if slot, ok := r.Context().Value(dialRetryKey{}).(*error); ok && isDialError(proxyErr) {
 				*slot = proxyErr
 				return
 			}
-			slog.Warn("rollout: backend proxy error", "backend", id, "addr", addr, "path", r.URL.Path, "error", proxyErr)
+			slog.Warn("proxy: backend error", "backend", id, "addr", addr, "path", r.URL.Path, "error", proxyErr)
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
@@ -149,17 +149,17 @@ func NewBackend(id, addr string, streaming bool, pool *BufferPool) (*Backend, er
 	}, nil
 }
 
-// InFlight 返回当前正在该后端上处理的请求数量。
+// InFlight 返回当前正在该后端上处理的在途请求数。
 func (b *Backend) InFlight() int64 {
 	return b.inFlight.Load()
 }
 
-// CloseIdleConnections 关闭指向该后端的空闲长连接。
+// CloseIdleConnections 关闭空闲长连接。
 func (b *Backend) CloseIdleConnections() {
 	b.Transport.CloseIdleConnections()
 }
 
-// WaitDrain 等待该后端上的全部活跃请求完成，或直到 ctx 超时取消。
+// WaitDrain 等待该后端上的全部在途请求排空，或直到 ctx 超时。
 func (b *Backend) WaitDrain(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
@@ -177,7 +177,7 @@ func (b *Backend) WaitDrain(ctx context.Context) error {
 	return err
 }
 
-// Router 维护单个 web 服务当前的活跃后端列表并执行原子切流。
+// Router 维护单个 web 服务的活跃后端列表并支持原子切流。
 type Router struct {
 	mu       sync.RWMutex
 	backends []*Backend
@@ -189,7 +189,7 @@ func NewRouter() *Router {
 	return &Router{}
 }
 
-// ServeHTTP 选择活跃后端并统计在途连接数，在建连失败且无请求体写出时自动切换当前活跃后端重试。
+// ServeHTTP 轮询活跃后端，切流瞬间遇到建连失败时自动切换活跃后端重试。
 func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b := rt.pickBackend("")
 	if b == nil {
@@ -216,12 +216,12 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		next := rt.pickBackend(b.ID)
 		if next == nil {
-			slog.Warn("rollout: backend proxy error", "backend", b.ID, "addr", b.Addr, "path", r.URL.Path, "error", dialErr)
+			slog.Warn("proxy: backend error", "backend", b.ID, "addr", b.Addr, "path", r.URL.Path, "error", dialErr)
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
 
-		slog.Info("rollout: retrying request on active backend after dial error",
+		slog.Info("proxy: retrying request on active backend after dial error",
 			"failed_backend", b.ID, "next_backend", next.ID, "path", r.URL.Path, "attempt", attempt+1, "error", dialErr)
 		b = next
 	}
@@ -256,7 +256,7 @@ func (rt *Router) serveOnBackend(b *Backend, w http.ResponseWriter, r *http.Requ
 	b.Proxy.ServeHTTP(w, r)
 }
 
-// Swap 将全部活跃后端原子替换为 next，并返回被替换的旧后端列表。
+// Swap 将全部活跃后端原子替换为 next，返回被替换的旧后端列表。
 func (rt *Router) Swap(next []*Backend) []*Backend {
 	copied := slices.Clone(next)
 	rt.mu.Lock()
@@ -266,24 +266,7 @@ func (rt *Router) Swap(next []*Backend) []*Backend {
 	return old
 }
 
-// Remove 从活跃列表中移除指定 ID 的后端并返回被移除实例。
-func (rt *Router) Remove(id string) *Backend {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-
-	for i, b := range rt.backends {
-		if b.ID == id {
-			updated := make([]*Backend, 0, len(rt.backends)-1)
-			updated = append(updated, rt.backends[:i]...)
-			updated = append(updated, rt.backends[i+1:]...)
-			rt.backends = updated
-			return b
-		}
-	}
-	return nil
-}
-
-// Server 封装绑定固定监听地址的前端 HTTP 服务器。
+// Server 封装绑定固定监听地址的前端 HTTP 反向代理服务器。
 type Server struct {
 	Addr     string
 	Router   *Router
@@ -291,14 +274,13 @@ type Server struct {
 	HTTP     *http.Server
 }
 
-// NewServer 在指定地址上监听并构建前端 HTTP 服务器。
+// NewServer 在指定地址上监听并构建前端 HTTP 代理服务器。
 func NewServer(listenAddr string) (*Server, error) {
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
-		return nil, fmt.Errorf("rollout: listen %s: %w", listenAddr, err)
+		return nil, fmt.Errorf("proxy: listen %s: %w", listenAddr, err)
 	}
 	router := NewRouter()
-	// 启用流式长连接传输，支持 SSE 与大文件响应。
 	srv := &http.Server{
 		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,

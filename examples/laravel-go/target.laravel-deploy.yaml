@@ -1,8 +1,4 @@
-# 复制至项目 deploy/targets/prod/laravel-deploy.yaml；同目录 .env、应用根目录 /var/www/<app> 与系统用户 <app> 均按约定自动推导。
-host: deploy@203.0.113.10
-
-overrides:
-  web:
-    replicas: 1
-    memory_limit: 1GiB
-    max_memory_restart: 1536MiB
+# 复制至项目 deploy/targets/prod/laravel-deploy.yaml；同目录 .env 将在发布时经控制面自动同步。
+host: deploy@10.0.0.11
+# 需要通过跳板机连接时按需填写：
+# proxy_jump: jump@203.0.113.10

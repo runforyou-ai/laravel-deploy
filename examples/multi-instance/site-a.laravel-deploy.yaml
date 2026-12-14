@@ -1,4 +1,3 @@
-# 同机双实例示例（站点 A）：复制至 deploy/targets/site-a/laravel-deploy.yaml，自动派生 /var/www/my-app-site-a、用户 my-app-site-a 与同目录 .env。
 app: my-app-site-a
 host: deploy@10.0.0.11
 overrides:
