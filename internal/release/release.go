@@ -2,6 +2,7 @@ package release
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -81,26 +83,17 @@ func AssetName(goos, goarch string) string {
 	return fmt.Sprintf("laravel-deploy_%s_%s", goos, goarch)
 }
 
-// LatestVersion 查询 GitHub Release 最新稳定版本号（移除前导 v）。
+// LatestVersion 查询 GitHub Release 最新稳定版本号，返回纯版本号字符串（如 "1.0.0"）。
 func (c *Client) LatestVersion(ctx context.Context) (string, error) {
-	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", strings.TrimRight(c.apiBase(), "/"), c.repo())
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "laravel-deploy")
-
-	resp, err := c.httpClient().Do(req)
+	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest",
+		strings.TrimRight(cmp.Or(c.APIBaseURL, defaultAPIBaseURL), "/"),
+		cmp.Or(c.Repo, DefaultRepo),
+	)
+	resp, err := c.doGet(ctx, endpoint, "application/vnd.github+json")
 	if err != nil {
 		return "", fmt.Errorf("query latest release: %w", err)
 	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("query latest release %s: HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
-	}
 
 	var payload struct {
 		TagName string `json:"tag_name"`
@@ -127,16 +120,28 @@ func (c *Client) DownloadBinary(ctx context.Context, version, goos, goarch strin
 	destPath := filepath.Join(destDir, asset)
 
 	if info, err := os.Stat(destPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Mode()&0o111 != 0 {
+		slog.Info("release: using cached binary", "version", ver, "asset", asset, "path", destPath)
 		return destPath, nil
 	}
 
 	tag := "v" + ver
-	baseURL := fmt.Sprintf("%s/%s/releases/download/%s", strings.TrimRight(c.downloadBase(), "/"), c.repo(), tag)
+	baseURL := fmt.Sprintf("%s/%s/releases/download/%s",
+		strings.TrimRight(cmp.Or(c.DownloadBaseURL, defaultDownloadBaseURL), "/"),
+		cmp.Or(c.Repo, DefaultRepo),
+		tag,
+	)
 
-	checksumData, err := c.fetchBytes(ctx, baseURL+"/checksums.txt", 1<<20)
+	slog.Info("release: downloading binary", "version", ver, "asset", asset, "url", baseURL+"/"+asset)
+	checksumResp, err := c.doGet(ctx, baseURL+"/checksums.txt", "")
 	if err != nil {
 		return "", fmt.Errorf("download checksums for %s: %w", tag, err)
 	}
+	checksumData, readErr := io.ReadAll(io.LimitReader(checksumResp.Body, 1<<20))
+	_ = checksumResp.Body.Close()
+	if readErr != nil {
+		return "", fmt.Errorf("read checksums for %s: %w", tag, readErr)
+	}
+
 	expectedSHA, err := lookupChecksum(checksumData, asset)
 	if err != nil {
 		return "", err
@@ -146,41 +151,28 @@ func (c *Client) DownloadBinary(ctx context.Context, version, goos, goarch strin
 		return "", fmt.Errorf("create release cache dir: %w", err)
 	}
 
-	tmpFile, err := os.CreateTemp(destDir, asset+".tmp-*")
+	assetResp, err := c.doGet(ctx, baseURL+"/"+asset, "")
 	if err != nil {
-		return "", fmt.Errorf("create temp download file: %w", err)
-	}
-	tmpPath := tmpFile.Name()
-	cleanupTmp := func() {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-	}
-
-	actualSHA, err := c.downloadAndHash(ctx, baseURL+"/"+asset, tmpFile)
-	if err != nil {
-		cleanupTmp()
 		return "", fmt.Errorf("download %s: %w", asset, err)
 	}
-	if !strings.EqualFold(actualSHA, expectedSHA) {
-		cleanupTmp()
-		return "", fmt.Errorf("checksum mismatch for %s: want %s, got %s", asset, expectedSHA, actualSHA)
+	defer assetResp.Body.Close()
+
+	hasher := sha256.New()
+	if err := writeExecutableAtomic(destPath, io.TeeReader(assetResp.Body, hasher), func() error {
+		actualSHA := hex.EncodeToString(hasher.Sum(nil))
+		if !strings.EqualFold(actualSHA, expectedSHA) {
+			return fmt.Errorf("checksum mismatch for %s: want %s, got %s", asset, expectedSHA, actualSHA)
+		}
+		return nil
+	}); err != nil {
+		return "", err
 	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("close downloaded binary: %w", err)
-	}
-	if err := os.Chmod(tmpPath, 0o755); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("chmod downloaded binary: %w", err)
-	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("promote cached binary: %w", err)
-	}
+
+	slog.Info("release: cached verified binary", "version", ver, "asset", asset, "path", destPath)
 	return destPath, nil
 }
 
-// ResolveRemoteBinary 为远端 Ubuntu 主机解析同版本 Linux 二进制本地路径；源码开发版且位于仓库目录时交叉编译临时二进制。
+// ResolveRemoteBinary 为远端 Ubuntu 主机解析 Linux 二进制本地路径：正式版下载同版本 Release，源码开发版在仓库目录内交叉编译，其余场景下载最新 Release。
 func (c *Client) ResolveRemoteBinary(ctx context.Context, currentVersion, goarch string) (string, func(), error) {
 	arch, err := NormalizeArch(goarch)
 	if err != nil {
@@ -202,6 +194,7 @@ func (c *Client) ResolveRemoteBinary(ctx context.Context, currentVersion, goarch
 			return "", nil, fmt.Errorf("create temp build dir: %w", err)
 		}
 		outPath := filepath.Join(tmpDir, AssetName("linux", arch))
+		slog.Info("release: cross-compiling remote binary from source", "arch", arch, "repo", repoRoot)
 		cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-ldflags=-s -w", "-o", outPath, ".")
 		cmd.Dir = repoRoot
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+arch)
@@ -244,37 +237,24 @@ func (c *Client) SelfUpgrade(ctx context.Context, currentVersion, targetVersion 
 		return UpgradeResult{Version: ver, Path: exePath, Updated: false}, nil
 	}
 
-	goos, goarch := c.targetPlatform()
+	goos := cmp.Or(c.GOOS, runtime.GOOS)
+	goarch := cmp.Or(c.GOARCH, runtime.GOARCH)
 	cachedPath, err := c.DownloadBinary(ctx, ver, goos, goarch)
 	if err != nil {
 		return UpgradeResult{}, err
 	}
 
-	if err := replaceExecutable(exePath, cachedPath); err != nil {
-		return UpgradeResult{}, err
+	src, err := os.Open(cachedPath)
+	if err != nil {
+		return UpgradeResult{}, fmt.Errorf("open downloaded binary: %w", err)
 	}
+	defer src.Close()
+
+	if err := writeExecutableAtomic(exePath, src, nil); err != nil {
+		return UpgradeResult{}, fmt.Errorf("replace executable %s: %w", exePath, err)
+	}
+	slog.Info("release: upgraded executable", "version", ver, "path", exePath)
 	return UpgradeResult{Version: ver, Path: exePath, Updated: true}, nil
-}
-
-func (c *Client) repo() string {
-	if c.Repo != "" {
-		return c.Repo
-	}
-	return DefaultRepo
-}
-
-func (c *Client) apiBase() string {
-	if c.APIBaseURL != "" {
-		return c.APIBaseURL
-	}
-	return defaultAPIBaseURL
-}
-
-func (c *Client) downloadBase() string {
-	if c.DownloadBaseURL != "" {
-		return c.DownloadBaseURL
-	}
-	return defaultDownloadBaseURL
 }
 
 func (c *Client) cacheDir() string {
@@ -288,23 +268,34 @@ func (c *Client) cacheDir() string {
 	return filepath.Join(base, "laravel-deploy", "releases")
 }
 
-func (c *Client) httpClient() *http.Client {
-	if c.HTTPClient != nil {
-		return c.HTTPClient
+func (c *Client) doGet(ctx context.Context, url, accept string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
 	}
-	return &http.Client{Timeout: 5 * time.Minute}
-}
-
-func (c *Client) targetPlatform() (string, string) {
-	goos := c.GOOS
-	if goos == "" {
-		goos = runtime.GOOS
+	req.Header.Set("User-Agent", "laravel-deploy")
+	if accept != "" {
+		req.Header.Set("Accept", accept)
 	}
-	goarch := c.GOARCH
-	if goarch == "" {
-		goarch = runtime.GOARCH
+	client := c.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Minute}
+		c.HTTPClient = client
 	}
-	return goos, goarch
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		msg := strings.TrimSpace(string(body))
+		if msg != "" {
+			return nil, fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, url, msg)
+		}
+		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
+	}
+	return resp, nil
 }
 
 func (c *Client) executablePath() (string, error) {
@@ -322,43 +313,41 @@ func (c *Client) executablePath() (string, error) {
 	return exe, nil
 }
 
-func (c *Client) fetchBytes(ctx context.Context, url string, maxBytes int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func writeExecutableAtomic(destPath string, src io.Reader, verify func() error) error {
+	destDir := filepath.Dir(destPath)
+	tmpFile, err := os.CreateTemp(destDir, "."+filepath.Base(destPath)+".new-*")
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("create staged file in %s: %w", destDir, err)
 	}
-	req.Header.Set("User-Agent", "laravel-deploy")
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, maxBytes))
-}
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
-func (c *Client) downloadAndHash(ctx context.Context, url string, dst io.Writer) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return "", err
+	if _, err := io.Copy(tmpFile, src); err != nil {
+		_ = tmpFile.Close()
+		return err
 	}
-	req.Header.Set("User-Agent", "laravel-deploy")
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return "", err
+	if verify != nil {
+		if err := verify(); err != nil {
+			_ = tmpFile.Close()
+			return err
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
+	if err := tmpFile.Close(); err != nil {
+		return err
 	}
-
-	hasher := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(dst, hasher), resp.Body); err != nil {
-		return "", err
+	if err := os.Chmod(tmpPath, 0o755); err != nil {
+		return err
 	}
-	return hex.EncodeToString(hasher.Sum(nil)), nil
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func lookupChecksum(data []byte, asset string) (string, error) {
@@ -373,43 +362,6 @@ func lookupChecksum(data []byte, asset string) (string, error) {
 		return "", fmt.Errorf("parse checksums.txt: %w", err)
 	}
 	return "", fmt.Errorf("checksum entry for %s not found in checksums.txt", asset)
-}
-
-func replaceExecutable(destPath, srcPath string) error {
-	src, err := os.Open(srcPath)
-	if err != nil {
-		return fmt.Errorf("open downloaded binary: %w", err)
-	}
-	defer src.Close()
-
-	destDir := filepath.Dir(destPath)
-	tmpFile, err := os.CreateTemp(destDir, "."+filepath.Base(destPath)+".new-*")
-	if err != nil {
-		return fmt.Errorf("create staged executable in %s: %w", destDir, err)
-	}
-	tmpPath := tmpFile.Name()
-	cleanup := func() {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-	}
-
-	if _, err := io.Copy(tmpFile, src); err != nil {
-		cleanup()
-		return fmt.Errorf("stage upgraded executable: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("close staged executable: %w", err)
-	}
-	if err := os.Chmod(tmpPath, 0o755); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("chmod staged executable: %w", err)
-	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("replace executable %s: %w", destPath, err)
-	}
-	return nil
 }
 
 func findSourceRepoRoot() (string, bool) {

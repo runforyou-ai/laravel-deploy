@@ -25,7 +25,11 @@ func NotifyStopping() error {
 // StartWatchdog 按 WatchdogSec 的一半间隔发送心跳保活。
 func StartWatchdog(ctx context.Context) {
 	interval, err := sddaemon.SdWatchdogEnabled(false)
-	if err != nil || interval <= 0 {
+	if err != nil {
+		slog.Warn("systemd: check watchdog failed", "error", err)
+		return
+	}
+	if interval <= 0 {
 		return
 	}
 	go func() {

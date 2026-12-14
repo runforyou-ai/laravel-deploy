@@ -69,6 +69,11 @@ func BuildArchive(ctx context.Context, cfg *config.Config, opts Options) (Artifa
 		if err := runBuildCommand(ctx, cfg, outDir, stdout, stderr); err != nil {
 			return Artifact{}, err
 		}
+		if strings.TrimSpace(cfg.Build.Command) == "" {
+			if err := copyIncludedAssets(cfg, outDir); err != nil {
+				return Artifact{}, err
+			}
+		}
 	}
 
 	appBin := filepath.Join(outDir, "app")
@@ -76,7 +81,10 @@ func BuildArchive(ctx context.Context, cfg *config.Config, opts Options) (Artifa
 		return Artifact{}, fmt.Errorf("build output missing executable %q", appBin)
 	}
 
-	releaseID := buildReleaseID(cfg.ConfigDir, opts.GitHash)
+	releaseID, err := buildReleaseID(ctx, cfg.ConfigDir, opts.GitHash)
+	if err != nil {
+		return Artifact{}, err
+	}
 	archiveFile, err := os.CreateTemp("", "laravel-deploy-artifact-*.tar.gz")
 	if err != nil {
 		return Artifact{}, fmt.Errorf("create temp archive: %w", err)
@@ -200,7 +208,6 @@ func defaultBuildScript(projectDir string) string {
 		b.WriteString("npm ci\nnpm run build\n")
 	}
 	b.WriteString(`CGO_ENABLED=0 GOOS=linux GOARCH="$LARAVEL_DEPLOY_ARCH" go build -trimpath -ldflags="-s -w" -o "$LARAVEL_DEPLOY_OUT/app" .` + "\n")
-	b.WriteString(`if [ -d public ]; then mkdir -p "$LARAVEL_DEPLOY_OUT/public" && cp -R public/. "$LARAVEL_DEPLOY_OUT/public/" && rm -f "$LARAVEL_DEPLOY_OUT/public/hot"; fi` + "\n")
 	return b.String()
 }
 
@@ -209,6 +216,10 @@ func stageExistingArtifacts(cfg *config.Config, outDir string) error {
 	if err := copyFile(srcBin, filepath.Join(outDir, "app"), 0o755); err != nil {
 		return fmt.Errorf("stage binary %s: %w", srcBin, err)
 	}
+	return copyIncludedAssets(cfg, outDir)
+}
+
+func copyIncludedAssets(cfg *config.Config, outDir string) error {
 	for _, rel := range cfg.Build.Include {
 		cleanRel, err := validateRelPath(rel)
 		if err != nil {
@@ -295,30 +306,40 @@ func validateRelPath(raw string) (string, error) {
 		return "", fmt.Errorf("unsafe archive path %q", raw)
 	}
 	cleaned := path.Clean(filepath.ToSlash(raw))
-	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 		return "", fmt.Errorf("archive path %q escapes destination", raw)
 	}
 	return cleaned, nil
 }
 
-func buildReleaseID(projectDir, explicitHash string) string {
+func buildReleaseID(ctx context.Context, projectDir, explicitHash string) (string, error) {
 	hash := strings.TrimSpace(explicitHash)
-	if hash == "" {
-		out, err := exec.Command("git", "-C", projectDir, "rev-parse", "--short=7", "HEAD").Output()
-		if err == nil {
-			hash = strings.TrimSpace(string(out))
+	if hash != "" {
+		if !ValidReleaseID.MatchString(hash) {
+			return "", fmt.Errorf("invalid git-hash %q: must match %s", explicitHash, ValidReleaseID.String())
+		}
+		return fmt.Sprintf("%s-%s", hash, time.Now().UTC().Format("20060102150405")), nil
+	}
+	out, err := exec.CommandContext(ctx, "git", "-C", projectDir, "rev-parse", "--short=7", "HEAD").Output()
+	if err == nil {
+		cand := strings.TrimSpace(string(out))
+		if ValidReleaseID.MatchString(cand) {
+			hash = cand
 		}
 	}
-	if hash == "" || !ValidReleaseID.MatchString(hash) {
+	if hash == "" {
 		hash = "nogit"
 	}
-	return fmt.Sprintf("%s-%s", hash, time.Now().UTC().Format("20060102150405"))
+	return fmt.Sprintf("%s-%s", hash, time.Now().UTC().Format("20060102150405")), nil
 }
 
 func copyTree(src, dst string) error {
-	info, err := os.Stat(src)
+	info, err := os.Lstat(src)
 	if err != nil {
 		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("build include contains unsupported symlink %q", src)
 	}
 	if !info.IsDir() {
 		return copyFile(src, dst, info.Mode().Perm())
@@ -332,11 +353,11 @@ func copyTree(src, dst string) error {
 			return err
 		}
 		target := filepath.Join(dst, rel)
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("build include contains unsupported symlink %q", p)
+		}
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
 		}
 		fi, err := d.Info()
 		if err != nil {

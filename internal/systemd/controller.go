@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -14,7 +15,7 @@ type Controller interface {
 	Start(ctx context.Context, unit string) error
 	Stop(ctx context.Context, unit string) error
 	IsActive(ctx context.Context, unit string) bool
-	MainPID(ctx context.Context, unit string) int
+	UnitStateAndPID(ctx context.Context, unit string) (active bool, pid int)
 	ListActive(ctx context.Context, pattern string) ([]string, error)
 	TimerStatus(ctx context.Context, unit string) (active bool, nextRun string, lastRun string)
 	UnitLogs(ctx context.Context, unit string, sinceUnix int64) (string, error)
@@ -39,17 +40,32 @@ func (SystemctlController) IsActive(ctx context.Context, unit string) bool {
 	return cmd.Run() == nil
 }
 
-// MainPID 返回指定 unit 的主进程 PID。
-func (SystemctlController) MainPID(ctx context.Context, unit string) int {
-	out, err := exec.CommandContext(ctx, "systemctl", "--no-ask-password", "show", "-p", "MainPID", "--value", unit).Output()
+// UnitStateAndPID 单次调用 systemctl show 同时获取 unit 的活跃状态与主进程 PID。
+func (SystemctlController) UnitStateAndPID(ctx context.Context, unit string) (bool, int) {
+	out, err := exec.CommandContext(ctx, "systemctl", "--no-ask-password", "show",
+		"-p", "ActiveState", "-p", "MainPID", unit).Output()
 	if err != nil {
-		return 0
+		slog.Warn("systemd: query unit state failed", "unit", unit, "error", err)
+		return false, 0
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
-	if err != nil {
-		return 0
+	var active bool
+	var pid int
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch k {
+		case "ActiveState":
+			active = v == "active"
+		case "MainPID":
+			if parsed, parseErr := strconv.Atoi(v); parseErr == nil {
+				pid = parsed
+			}
+		}
 	}
-	return pid
+	return active, pid
 }
 
 // ListActive 列出匹配通配符且处于 active 或 activating 状态的 unit 名称。
@@ -72,14 +88,15 @@ func (SystemctlController) ListActive(ctx context.Context, pattern string) ([]st
 	return units, nil
 }
 
-// TimerStatus 查询指定 timer 的激活状态、下次触发时间与上次触发时间。
-func (c SystemctlController) TimerStatus(ctx context.Context, unit string) (bool, string, string) {
-	active := c.IsActive(ctx, unit)
+// TimerStatus 单次调用 systemctl show 查询 timer 的激活状态、下次触发时间与上次触发时间。
+func (SystemctlController) TimerStatus(ctx context.Context, unit string) (bool, string, string) {
 	out, err := exec.CommandContext(ctx, "systemctl", "--no-ask-password", "show",
-		"-p", "NextElapseUSecRealtime", "-p", "LastTriggerUSec", unit).Output()
+		"-p", "ActiveState", "-p", "NextElapseUSecRealtime", "-p", "LastTriggerUSec", unit).Output()
 	if err != nil {
-		return active, "", ""
+		slog.Warn("systemd: query timer status failed", "unit", unit, "error", err)
+		return false, "", ""
 	}
+	var active bool
 	var nextRun, lastRun string
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		k, v, ok := strings.Cut(line, "=")
@@ -91,6 +108,8 @@ func (c SystemctlController) TimerStatus(ctx context.Context, unit string) (bool
 			v = ""
 		}
 		switch k {
+		case "ActiveState":
+			active = v == "active"
 		case "NextElapseUSecRealtime":
 			nextRun = v
 		case "LastTriggerUSec":
@@ -100,7 +119,7 @@ func (c SystemctlController) TimerStatus(ctx context.Context, unit string) (bool
 	return active, nextRun, lastRun
 }
 
-// UnitLogs 读取指定 oneshot unit 自指定时间戳以来的日志输出。
+// UnitLogs 读取指定 systemd unit 自 sinceUnix 时间戳以来的 journald 日志输出。
 func (SystemctlController) UnitLogs(ctx context.Context, unit string, sinceUnix int64) (string, error) {
 	args := []string{"-u", unit, "--no-pager", "-o", "cat"}
 	if sinceUnix > 0 {

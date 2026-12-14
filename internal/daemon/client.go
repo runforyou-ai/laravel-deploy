@@ -62,14 +62,15 @@ func (c *Client) DeployStream(ctx context.Context, releaseID string, migrate boo
 	return out, nil
 }
 
-// PushEnv 将生产环境变量内容推送至控制面安全目录（免 sudo）。
+// PushEnv 通过控制面 Unix Domain Socket 将生产环境变量内容写入隔离目录。
 func (c *Client) PushEnv(ctx context.Context, content io.Reader) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/env", content)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "text/plain; charset=utf-8")
-	return c.doRequest(req, nil)
+	_, err = c.doBytes(req)
+	return err
 }
 
 // PullEnv 从控制面读取生产环境变量内容。
@@ -78,23 +79,10 @@ func (c *Client) PullEnv(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 300 {
-		return nil, parseAPIError(http.MethodGet, "/v1/env", resp.StatusCode, data)
-	}
-	return data, nil
+	return c.doBytes(req)
 }
 
-// Exec 在无 Shell 沙箱化的 systemd unit 中执行当前版本应用命令。
+// Exec 通过控制面在只读沙箱化的 systemd unit 中执行当前版本应用命令。
 func (c *Client) Exec(ctx context.Context, args []string) (ExecResponse, error) {
 	var resp ExecResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/exec", ExecRequest{Args: args}, &resp); err != nil {
@@ -123,18 +111,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, out 
 }
 
 func (c *Client) doRequest(req *http.Request, out any) error {
-	resp, err := c.http.Do(req)
+	data, err := c.doBytes(req)
 	if err != nil {
 		return err
-	}
-	defer resp.Body.Close()
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode >= 300 {
-		return parseAPIError(req.Method, req.URL.Path, resp.StatusCode, data)
 	}
 	if out != nil && len(bytes.TrimSpace(data)) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
@@ -142,6 +121,23 @@ func (c *Client) doRequest(req *http.Request, out any) error {
 		}
 	}
 	return nil
+}
+
+func (c *Client) doBytes(req *http.Request) ([]byte, error) {
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		return nil, parseAPIError(req.Method, req.URL.Path, resp.StatusCode, data)
+	}
+	return data, nil
 }
 
 func parseAPIError(method, path string, status int, data []byte) error {

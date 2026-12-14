@@ -1,4 +1,4 @@
-// Command laravel-deploy 提供跨语言应用打包、零停机本地守护进程及基于 SSH 的单机/多机滚动部署 CLI。
+// Command laravel-deploy 是面向 Laravel Go 的 systemd 沙箱与零停机部署 CLI。
 package main
 
 import (

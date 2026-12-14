@@ -62,12 +62,11 @@ func (d *Deployer) checkHost(ctx context.Context, cfg *config.Config, h config.R
 	target := cfg.Target
 	var checks []DoctorCheck
 
-	proxyJump := strings.TrimSpace(target.ProxyJump)
 	out, err := runSSHCapture(ctx, d.Runner, target, "uname -s && uname -m", nil)
 	if err != nil {
 		fix := fmt.Sprintf("请确认本机可直接执行 ssh %s 完成免密登录", target.Host)
-		if proxyJump != "" {
-			fix = fmt.Sprintf("请确认本机可直接执行 ssh -J %s %s 完成免密登录", proxyJump, target.Host)
+		if target.ProxyJump != "" {
+			fix = fmt.Sprintf("请确认本机可直接执行 ssh -J %s %s 完成免密登录", target.ProxyJump, target.Host)
 		}
 		checks = append(checks, DoctorCheck{
 			Scope:  scope,
@@ -78,12 +77,12 @@ func (d *Deployer) checkHost(ctx context.Context, cfg *config.Config, h config.R
 		})
 		return checks
 	}
-	if proxyJump != "" {
+	if target.ProxyJump != "" {
 		checks = append(checks, DoctorCheck{
 			Scope:  scope,
 			Name:   "SSH 跳板机",
 			Status: DoctorPass,
-			Detail: proxyJump,
+			Detail: target.ProxyJump,
 		})
 	}
 
@@ -145,7 +144,7 @@ func (d *Deployer) checkHost(ctx context.Context, cfg *config.Config, h config.R
 	if d.isControlSocketReady(ctx, cfg) {
 		checks = append(checks, DoctorCheck{
 			Scope:  scope,
-			Name:   "控制面免 sudo 通道",
+			Name:   "控制面 Unix Socket 通道",
 			Status: DoctorPass,
 			Detail: sock,
 		})
@@ -155,7 +154,7 @@ func (d *Deployer) checkHost(ctx context.Context, cfg *config.Config, h config.R
 			Name:   "初始化特权准备",
 			Status: DoctorFail,
 			Detail: "控制面尚未初始化，且当前 SSH 账号无免密 sudo 权限",
-			Fix:    "首次执行 laravel-deploy init 需要免密 sudo 权限，初始化完成后日常 deploy 即可脱离 sudo",
+			Fix:    "首次执行 laravel-deploy init 需要免密 sudo 权限；初始化完成后日常操作通过控制面 Unix Socket 与 journald 执行",
 		})
 	} else {
 		checks = append(checks, DoctorCheck{
@@ -180,6 +179,8 @@ func (d *Deployer) checkHost(ctx context.Context, cfg *config.Config, h config.R
 
 	if dfOut, err := runSSHCapture(ctx, d.Runner, target, "df -Ph / | tail -n 1 | awk '{print $4\" 可用 (已用 \"$5\")\"}'", nil); err == nil {
 		checks = append(checks, DoctorCheck{Scope: scope, Name: "根目录磁盘空间", Status: DoctorPass, Detail: strings.TrimSpace(dfOut)})
+	} else {
+		checks = append(checks, DoctorCheck{Scope: scope, Name: "根目录磁盘空间", Status: DoctorWarn, Detail: err.Error()})
 	}
 
 	if target.EnvFile != "" {
@@ -195,12 +196,16 @@ func (d *Deployer) checkHost(ctx context.Context, cfg *config.Config, h config.R
 			})
 		}
 	} else {
+		targetLabel := target.Name
+		if targetLabel == "" {
+			targetLabel = "<target>"
+		}
 		checks = append(checks, DoctorCheck{
 			Scope:  scope,
 			Name:   "生产环境变量文件",
 			Status: DoctorWarn,
 			Detail: "目标目录未发现 .env 文件",
-			Fix:    "请在 deploy/targets/<target>/.env 中填写生产环境变量",
+			Fix:    fmt.Sprintf("请在 deploy/targets/%s/.env 中填写生产环境变量", targetLabel),
 		})
 	}
 

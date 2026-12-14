@@ -11,13 +11,7 @@ import (
 	"syscall"
 )
 
-// ExecShimSpec 定义在无 Shell 沙箱内通过 syscall.Exec 原地执行应用命令的参数文件格式。
-type ExecShimSpec struct {
-	ReleaseDir string   `json:"release_dir"`
-	Args       []string `json:"args"`
-}
-
-// RunExecShim 读取参数文件并在校验目录后原地替换进程为当前版本 app 二进制。
+// RunExecShim 读取参数文件，切换工作目录至 spec.ReleaseDir 并通过 syscall.Exec 原地执行其中的 app 二进制。
 func RunExecShim(specPath string) error {
 	data, err := os.ReadFile(specPath)
 	if err != nil {

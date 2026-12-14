@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -22,10 +21,11 @@ func newSetupCmd(opts *rootOptions) *cobra.Command {
 		Short:   "自动探测 Laravel Go 项目并生成声明式部署配置",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			dir := filepath.Dir(opts.configPath)
-			if absCfg, err := filepath.Abs(opts.configPath); err == nil {
-				dir = filepath.Dir(absCfg)
+			absCfg, err := filepath.Abs(opts.configPath)
+			if err != nil {
+				return fmt.Errorf("resolve config path: %w", err)
 			}
+			dir := filepath.Dir(absCfg)
 
 			detected := setup.DetectProject(dir)
 			setupOpts := setup.DefaultOptions(detected)
@@ -43,14 +43,13 @@ func newSetupCmd(opts *rootOptions) *cobra.Command {
 			}
 			setupOpts.Force = force
 
-			printer := ui.NewPrinter(cmd.OutOrStdout())
-			if !yes && ui.NewPrinter(os.Stdout).IsTTY() {
-				var err error
+			out := cmd.OutOrStdout()
+			printer := ui.NewPrinter(out)
+			if !yes && printer.IsTTY() {
 				setupOpts, err = setup.PromptInteractive(setupOpts)
 				if err != nil {
 					return err
 				}
-				setupOpts.Force = force
 			}
 
 			res, err := setup.WriteFiles(setupOpts)
@@ -58,7 +57,6 @@ func newSetupCmd(opts *rootOptions) *cobra.Command {
 				return err
 			}
 
-			out := cmd.OutOrStdout()
 			printer.OK(fmt.Sprintf("已生成项目配置: %s", res.ProjectConfigPath))
 			printer.OK(fmt.Sprintf("已生成目标配置: %s", res.TargetConfigPath))
 			if res.UpdatedGitignore {

@@ -1,8 +1,6 @@
 package remote
 
 import (
-	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,11 +27,13 @@ type StepReporter interface {
 	Info(msg string)
 }
 
-// Deployer 编排一次性特权初始化与日常免 sudo 流式零停机发布。
+// Deployer 编排一次性特权初始化与经由控制面 Unix Socket 的日常流式零停机发布。
 type Deployer struct {
 	Runner         Runner
 	BinaryResolver func(ctx context.Context, goarch string) (localPath string, cleanup func(), err error)
 	Reporter       StepReporter
+	Stdout         io.Writer
+	Stderr         io.Writer
 }
 
 // NewDeployer 创建绑定指定 SSH 执行器的 Deployer。
@@ -41,7 +41,25 @@ func NewDeployer(runner Runner) *Deployer {
 	if runner == nil {
 		runner = ExecRunner{}
 	}
-	return &Deployer{Runner: runner}
+	return &Deployer{
+		Runner: runner,
+		Stdout: os.Stdout,
+		Stderr: os.Stderr,
+	}
+}
+
+func (d *Deployer) stdout() io.Writer {
+	if d.Stdout != nil {
+		return d.Stdout
+	}
+	return os.Stdout
+}
+
+func (d *Deployer) stderr() io.Writer {
+	if d.Stderr != nil {
+		return d.Stderr
+	}
+	return os.Stderr
 }
 
 func (d *Deployer) step(label string, fn func() error) error {
@@ -93,7 +111,7 @@ func (d *Deployer) Init(ctx context.Context, cfg *config.Config, opts InitOption
 
 func (d *Deployer) initSingleHost(ctx context.Context, cfg *config.Config, opts InitOptions) error {
 	target := cfg.Target
-	if err := runSSHChecked(ctx, d.Runner, target, buildInitUsersAndDirsCmd(cfg), nil); err != nil {
+	if err := runSSHChecked(ctx, d.Runner, target, buildInitUsersAndDirsCmd(cfg), nil, d.stdout()); err != nil {
 		return fmt.Errorf("prepare users and directories: %w", err)
 	}
 
@@ -101,12 +119,7 @@ func (d *Deployer) initSingleHost(ctx context.Context, cfg *config.Config, opts 
 		return err
 	}
 
-	bundle, err := systemd.RenderAll(cfg, systemd.UnitOptions{
-		DeployBin:   target.DeployBin,
-		AppDir:      target.RemoteDir,
-		StateDir:    remoteStateDir(cfg),
-		ServiceUser: target.ServiceUser,
-	})
+	bundle, err := systemd.RenderAll(cfg)
 	if err != nil {
 		return err
 	}
@@ -128,7 +141,7 @@ func (d *Deployer) initSingleHost(ctx context.Context, cfg *config.Config, opts 
 		"sudo sh -eu -c 'dir=$(dirname \"$1\") && mkdir -p \"$dir\" && tmp=$(mktemp \"$dir/.laravel-deploy.XXXXXX\") && cat > \"$tmp\" && if getent group polkitd >/dev/null 2>&1; then chown root:polkitd \"$tmp\" && chmod 0640 \"$tmp\"; else chown root:root \"$tmp\" && chmod 0644 \"$tmp\"; fi && mv -f \"$tmp\" \"$1\"' _ %s",
 		ShellQuote(bundle.PolkitFile),
 	)
-	if err := runSSHChecked(ctx, d.Runner, target, polkitInstall, strings.NewReader(bundle.PolkitRule)); err != nil {
+	if err := runSSHChecked(ctx, d.Runner, target, polkitInstall, strings.NewReader(bundle.PolkitRule), d.stdout()); err != nil {
 		return fmt.Errorf("install polkit rule %s: %w", bundle.PolkitFile, err)
 	}
 
@@ -141,7 +154,7 @@ func (d *Deployer) initSingleHost(ctx context.Context, cfg *config.Config, opts 
 		}
 	}
 	enableCmds = append(enableCmds, fmt.Sprintf("sudo systemctl restart %s", ShellQuote(systemd.DaemonUnitName(cfg.App))))
-	if err := runSSHChecked(ctx, d.Runner, target, strings.Join(enableCmds, " && "), nil); err != nil {
+	if err := runSSHChecked(ctx, d.Runner, target, strings.Join(enableCmds, " && "), nil, d.stdout()); err != nil {
 		return fmt.Errorf("enable and start systemd units: %w", err)
 	}
 
@@ -159,10 +172,10 @@ func (d *Deployer) initSingleHost(ctx context.Context, cfg *config.Config, opts 
 
 func buildInitUsersAndDirsCmd(cfg *config.Config) string {
 	target := cfg.Target
-	appUser := cmp.Or(target.ServiceUser, cfg.App)
+	appUser := target.ServiceUser
 	ctlUser := config.ControlUser(appUser)
-	appDir := filepath.ToSlash(cmp.Or(target.RemoteDir, "/var/www/"+cfg.App))
-	stateDir := remoteStateDir(cfg)
+	appDir := filepath.ToSlash(target.RemoteDir)
+	stateDir := filepath.ToSlash(target.StateDir)
 
 	createAppUser := fmt.Sprintf("sudo useradd --system --user-group --no-create-home --home-dir %s --shell /usr/sbin/nologin %s",
 		ShellQuote(appDir), ShellQuote(appUser))
@@ -172,7 +185,7 @@ func buildInitUsersAndDirsCmd(cfg *config.Config) string {
 	cmds := []string{
 		fmt.Sprintf("(id -u %s >/dev/null 2>&1 || %s)", ShellQuote(appUser), createAppUser),
 		fmt.Sprintf("(id -u %s >/dev/null 2>&1 || %s)", ShellQuote(ctlUser), createCtlUser),
-		// 将部署账号加入控制面组与日志组，日常 deploy/status/logs/exec/env 全程无需 sudo。
+		// 将部署账号加入控制面组与 systemd-journal 组，使日常 deploy/status/logs/exec/env 直接通过控制面 Socket 与 journalctl 执行。
 		fmt.Sprintf("sudo usermod -aG %s \"$(id -un)\"", ShellQuote(ctlUser)),
 		fmt.Sprintf("(getent group systemd-journal >/dev/null 2>&1 && sudo usermod -aG systemd-journal \"$(id -un)\" && sudo usermod -aG systemd-journal %s || true)", ShellQuote(ctlUser)),
 		fmt.Sprintf("sudo mkdir -p %s %s %s %s %s %s",
@@ -196,7 +209,7 @@ func buildInitUsersAndDirsCmd(cfg *config.Config) string {
 			ShellQuote(path.Join(stateDir, "links")),
 			ShellQuote(path.Join(stateDir, "specs")),
 		),
-		// env 目录仅控制面用户与 root 可访问，业务用户与沙箱完全隔离。
+		// env 目录权限设为 0700，仅控制面用户与 root 可访问。
 		fmt.Sprintf("sudo chown %s:%s %s && sudo chmod 0700 %s",
 			ShellQuote(ctlUser), ShellQuote(ctlUser),
 			ShellQuote(path.Join(stateDir, "env")),
@@ -217,7 +230,7 @@ func buildInitUsersAndDirsCmd(cfg *config.Config) string {
 func (d *Deployer) ensureRemoteBinary(ctx context.Context, cfg *config.Config, opts InitOptions) error {
 	target := cfg.Target
 	if opts.DeployBinPath != "" {
-		return d.installRemoteBinaryFromPath(ctx, target, opts.DeployBinPath, opts.UpgradeDeploy)
+		return d.installRemoteBinaryFromPath(ctx, target, opts.DeployBinPath)
 	}
 	if d.BinaryResolver == nil {
 		return nil
@@ -240,13 +253,10 @@ func (d *Deployer) ensureRemoteBinary(ctx context.Context, cfg *config.Config, o
 	if cleanup != nil {
 		defer cleanup()
 	}
-	return d.installRemoteBinaryFromPath(ctx, target, localBin, true)
+	return d.installRemoteBinaryFromPath(ctx, target, localBin)
 }
 
-func (d *Deployer) installRemoteBinaryFromPath(ctx context.Context, target config.TargetConfig, localPath string, force bool) error {
-	if !force && d.Runner.RunSSH(ctx, target, fmt.Sprintf("test -x %s", ShellQuote(target.DeployBin)), nil, io.Discard, io.Discard) == nil {
-		return nil
-	}
+func (d *Deployer) installRemoteBinaryFromPath(ctx context.Context, target config.TargetConfig, localPath string) error {
 	f, err := os.Open(localPath)
 	if err != nil {
 		return fmt.Errorf("open binary %s: %w", localPath, err)
@@ -255,13 +265,13 @@ func (d *Deployer) installRemoteBinaryFromPath(ctx context.Context, target confi
 	return d.installRootFile(ctx, target, target.DeployBin, 0o755, "root:root", f)
 }
 
-// installRootFile 通过 SSH stdin 管道直接在目标目录创建临时文件并原子替换，不经过全局 /tmp。
+// installRootFile 通过 SSH 标准输入管道在目标同级目录创建临时文件并原子替换目标路径。
 func (d *Deployer) installRootFile(ctx context.Context, target config.TargetConfig, dest string, mode os.FileMode, owner string, content io.Reader) error {
 	cmd := fmt.Sprintf(
 		"sudo sh -eu -c 'dir=$(dirname \"$1\") && mkdir -p \"$dir\" && tmp=$(mktemp \"$dir/.laravel-deploy.XXXXXX\") && cat > \"$tmp\" && chown %s \"$tmp\" && chmod %04o \"$tmp\" && mv -f \"$tmp\" \"$1\"' _ %s",
 		ShellQuote(owner), mode, ShellQuote(dest),
 	)
-	return runSSHChecked(ctx, d.Runner, target, cmd, content)
+	return runSSHChecked(ctx, d.Runner, target, cmd, content, d.stdout())
 }
 
 func (d *Deployer) isControlSocketReady(ctx context.Context, cfg *config.Config) bool {
@@ -282,10 +292,11 @@ func (d *Deployer) waitControlSocketReady(ctx context.Context, cfg *config.Confi
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
-	return fmt.Errorf("control socket %s not ready after %s (check systemd service %s)", config.SocketPath(cfg.App), timeout, systemd.DaemonUnitName(cfg.App))
+	return fmt.Errorf("control socket %s not ready after %s (check systemd service %s; if SSH ControlMaster is enabled, close the multiplexed master connection to refresh group membership)",
+		config.SocketPath(cfg.App), timeout, systemd.DaemonUnitName(cfg.App))
 }
 
-// Deploy 按 hosts 声明顺序执行免 sudo 流式零停机发布，本机仅交叉编译打包一次。
+// Deploy 本机交叉编译打包一次，并按 hosts 声明顺序通过 SSH 管道流式推送至控制面完成零停机发布。
 func (d *Deployer) Deploy(ctx context.Context, cfg *config.Config, opts DeployOptions) (build.Artifact, error) {
 	var art build.Artifact
 	var ownArchive bool
@@ -297,7 +308,15 @@ func (d *Deployer) Deploy(ctx context.Context, cfg *config.Config, opts DeployOp
 		}
 		relID := strings.TrimSpace(opts.ReleaseID)
 		if relID == "" {
-			relID = fmt.Sprintf("manual-%s", time.Now().UTC().Format("20060102150405"))
+			hash := strings.TrimSpace(opts.GitHash)
+			if hash == "" {
+				hash = "manual"
+			} else if !build.ValidReleaseID.MatchString(hash) {
+				return build.Artifact{}, fmt.Errorf("invalid git-hash %q: must match %s", opts.GitHash, build.ValidReleaseID.String())
+			}
+			relID = fmt.Sprintf("%s-%s", hash, time.Now().UTC().Format("20060102150405"))
+		} else if !build.ValidReleaseID.MatchString(relID) {
+			return build.Artifact{}, fmt.Errorf("invalid release_id %q: must match %s", relID, build.ValidReleaseID.String())
 		}
 		art = build.Artifact{ReleaseID: relID, ArchivePath: opts.ArchivePath, Size: info.Size()}
 	} else {
@@ -306,6 +325,8 @@ func (d *Deployer) Deploy(ctx context.Context, cfg *config.Config, opts DeployOp
 			art, err = build.BuildArchive(ctx, cfg, build.Options{
 				GitHash:   opts.GitHash,
 				SkipBuild: opts.SkipBuild,
+				Stdout:    d.stdout(),
+				Stderr:    d.stderr(),
 			})
 			return err
 		}); err != nil {
@@ -348,7 +369,7 @@ func (d *Deployer) Deploy(ctx context.Context, cfg *config.Config, opts DeployOp
 				ShellQuote(art.ReleaseID),
 				hostCfg.Migrate,
 			)
-			return runSSHChecked(ctx, d.Runner, hostCfg.Target, cmd, f)
+			return runSSHChecked(ctx, d.Runner, hostCfg.Target, cmd, f, d.stdout())
 		})
 	})
 	if err != nil {
@@ -357,7 +378,7 @@ func (d *Deployer) Deploy(ctx context.Context, cfg *config.Config, opts DeployOp
 	return art, nil
 }
 
-// RemoteStatusHosts 通过控制面 Unix Socket 免 sudo 查询全部或指定节点状态。
+// RemoteStatusHosts 通过控制面 Unix Socket 查询全部或指定节点状态。
 func (d *Deployer) RemoteStatusHosts(ctx context.Context, cfg *config.Config, hostFilter string) ([]HostStatus, error) {
 	var results []HostStatus
 	err := forEachHost(cfg, hostFilter, "status", func(hostCfg *config.Config, h config.ResolvedHost) error {
@@ -384,7 +405,7 @@ func (d *Deployer) RemoteStatusHosts(ctx context.Context, cfg *config.Config, ho
 	return results, nil
 }
 
-// RemoteExec 通过控制面免 sudo 在无 Shell 沙箱内执行当前版本应用命令。
+// RemoteExec 通过控制面 Unix Socket 在只读沙箱内执行当前版本应用命令。
 func (d *Deployer) RemoteExec(ctx context.Context, cfg *config.Config, hostFilter string, args []string) error {
 	hostCfg, chosen, err := pickTargetHost(cfg, hostFilter)
 	if err != nil {
@@ -396,17 +417,17 @@ func (d *Deployer) RemoteExec(ctx context.Context, cfg *config.Config, hostFilte
 		ShellQuote(hostCfg.App),
 		ShellJoin(args),
 	)
-	return runSSHChecked(ctx, d.Runner, hostCfg.Target, cmd, nil)
+	return runSSHChecked(ctx, d.Runner, hostCfg.Target, cmd, nil, d.stdout())
 }
 
-// RemoteLogs 直接通过 journalctl 查看应用控制面与全部业务沙箱 unit 日志（免 sudo）。
+// RemoteLogs 通过远端 journalctl 查看应用控制面与全部业务沙箱 unit 日志。
 func (d *Deployer) RemoteLogs(ctx context.Context, cfg *config.Config, hostFilter string, follow bool, lines int) error {
+	if lines <= 0 {
+		return fmt.Errorf("lines must be positive, got %d", lines)
+	}
 	hostCfg, chosen, err := pickTargetHost(cfg, hostFilter)
 	if err != nil {
 		return err
-	}
-	if lines <= 0 {
-		lines = 100
 	}
 	slog.Info("remote: streaming journald logs", "name", chosen.Name, "host", chosen.Target.Host)
 	cmd := fmt.Sprintf("journalctl -u %s -u %s -n %d --no-pager",
@@ -417,10 +438,10 @@ func (d *Deployer) RemoteLogs(ctx context.Context, cfg *config.Config, hostFilte
 	if follow {
 		cmd += " -f"
 	}
-	return d.Runner.RunSSH(ctx, hostCfg.Target, cmd, nil, os.Stdout, os.Stderr)
+	return d.Runner.RunSSH(ctx, hostCfg.Target, cmd, nil, d.stdout(), d.stderr())
 }
 
-// PushEnv 通过控制面 Unix Socket 免 sudo 推送生产 .env 文件。
+// PushEnv 通过控制面 Unix Socket 推送生产 .env 文件。
 func (d *Deployer) PushEnv(ctx context.Context, cfg *config.Config, hostFilter, localPath string) error {
 	return forEachHost(cfg, hostFilter, "env push", func(hostCfg *config.Config, h config.ResolvedHost) error {
 		srcPath := resolveLocalEnvSource(hostCfg, localPath)
@@ -441,11 +462,11 @@ func (d *Deployer) pushEnvSingleHost(ctx context.Context, cfg *config.Config, sr
 	defer f.Close()
 
 	cmd := fmt.Sprintf("%s ctl env-push --app %s", ShellQuote(cfg.Target.DeployBin), ShellQuote(cfg.App))
-	return runSSHChecked(ctx, d.Runner, cfg.Target, cmd, f)
+	return runSSHChecked(ctx, d.Runner, cfg.Target, cmd, f, d.stdout())
 }
 
-// PullEnv 通过控制面 Unix Socket 免 sudo 拉取生产 .env 文件。
-func (d *Deployer) PullEnv(ctx context.Context, cfg *config.Config, hostFilter, outPath string, stdout *bytes.Buffer) (string, error) {
+// PullEnv 通过控制面 Unix Socket 拉取生产 .env 文件。
+func (d *Deployer) PullEnv(ctx context.Context, cfg *config.Config, hostFilter, outPath string, stdout io.Writer) (string, error) {
 	hostCfg, chosen, err := pickTargetHost(cfg, hostFilter)
 	if err != nil {
 		return "", err
@@ -457,7 +478,9 @@ func (d *Deployer) PullEnv(ctx context.Context, cfg *config.Config, hostFilter, 
 	}
 	if outPath == "-" {
 		if stdout != nil {
-			stdout.WriteString(data)
+			if _, err := io.WriteString(stdout, data); err != nil {
+				return "", err
+			}
 		}
 		return "-", nil
 	}
@@ -476,12 +499,16 @@ func forEachHost(cfg *config.Config, hostFilter, action string, fn func(hostCfg 
 	if err != nil {
 		return err
 	}
-	for _, h := range hosts {
+	hostCfgs := make([]*config.Config, len(hosts))
+	for i, h := range hosts {
 		hostCfg, err := cfg.ConfigForHost(h)
 		if err != nil {
 			return err
 		}
-		if err := fn(hostCfg, h); err != nil {
+		hostCfgs[i] = hostCfg
+	}
+	for i, h := range hosts {
+		if err := fn(hostCfgs[i], h); err != nil {
 			return fmt.Errorf("%s failed on host %s (%s): %w", action, h.Name, h.Target.Host, err)
 		}
 	}
@@ -507,15 +534,8 @@ func pickTargetHost(cfg *config.Config, hostFilter string) (*config.Config, conf
 	return hostCfg, chosen, nil
 }
 
-func remoteStateDir(cfg *config.Config) string {
-	return filepath.ToSlash(cmp.Or(cfg.Target.StateDir, "/var/lib/laravel-deploy/"+cfg.App))
-}
-
 func resolveLocalEnvSource(cfg *config.Config, explicit string) string {
 	if p := strings.TrimSpace(explicit); p != "" {
-		if !filepath.IsAbs(p) && cfg.ConfigDir != "" {
-			return filepath.Join(cfg.ConfigDir, p)
-		}
 		return p
 	}
 	if cfg.Target.EnvFile != "" {
@@ -530,9 +550,6 @@ func resolveLocalEnvSource(cfg *config.Config, explicit string) string {
 
 func resolveLocalEnvDest(cfg *config.Config, explicit string) string {
 	if p := strings.TrimSpace(explicit); p != "" {
-		if !filepath.IsAbs(p) && cfg.ConfigDir != "" {
-			return filepath.Join(cfg.ConfigDir, p)
-		}
 		return p
 	}
 	if cfg.Target.EnvFile != "" {

@@ -4,8 +4,9 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
-	"log/slog"
+	"maps"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -28,29 +29,19 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 	sort.Strings(allServices)
 
 	if len(c.Target.Hosts) == 0 {
-		if strings.TrimSpace(c.Target.Host) == "" {
+		targetCopy := c.Target
+		normalizeTarget(c.App, &targetCopy)
+		if targetCopy.Host == "" {
 			return nil, errors.New("target host or hosts is required")
 		}
-		if c.Target.SSHPort <= 0 || c.Target.SSHPort > 65535 {
-			return nil, fmt.Errorf("target ssh_port %d out of range", c.Target.SSHPort)
+		if targetCopy.SSHPort <= 0 || targetCopy.SSHPort > 65535 {
+			return nil, fmt.Errorf("target ssh_port %d out of range", targetCopy.SSHPort)
 		}
-		proxyJump := strings.TrimSpace(c.Target.ProxyJump)
-		if strings.ContainsAny(proxyJump, " \t\r\n") {
+		if strings.ContainsAny(targetCopy.ProxyJump, " \t\r\n") {
 			return nil, fmt.Errorf("target proxy_jump %q cannot contain whitespace", c.Target.ProxyJump)
 		}
 		if filterName != "" && filterName != "default" {
 			return nil, fmt.Errorf("host %q not found in single-host target", filterName)
-		}
-		targetCopy := c.Target
-		targetCopy.ProxyJump = proxyJump
-		if strings.TrimSpace(targetCopy.RemoteDir) == "" {
-			targetCopy.RemoteDir = "/var/www/" + c.App
-		}
-		if strings.TrimSpace(targetCopy.StateDir) == "" {
-			targetCopy.StateDir = "/var/lib/laravel-deploy/" + c.App
-		}
-		if strings.TrimSpace(targetCopy.ServiceUser) == "" {
-			targetCopy.ServiceUser = c.App
 		}
 		return []ResolvedHost{{
 			Name:     "default",
@@ -85,10 +76,10 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 		return nil, fmt.Errorf("at most one host can be marked primary, got %d", primaryCount)
 	}
 
-	serviceHostCounts := make(map[string]int)
 	resolved := make([]ResolvedHost, 0, len(c.Target.Hosts))
 	for i, h := range c.Target.Hosts {
-		if strings.TrimSpace(h.Host) == "" {
+		hostAddr := strings.TrimSpace(h.Host)
+		if hostAddr == "" {
 			return nil, fmt.Errorf("host %q requires ssh host address", h.Name)
 		}
 		sshPort := cmp.Or(h.SSHPort, c.Target.SSHPort, 22)
@@ -99,8 +90,6 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 		if strings.ContainsAny(proxyJump, " \t\r\n") {
 			return nil, fmt.Errorf("host %q proxy_jump %q cannot contain whitespace", h.Name, proxyJump)
 		}
-		remoteDir := cmp.Or(h.RemoteDir, c.Target.RemoteDir, "/var/www/"+c.App)
-		stateDir := cmp.Or(h.StateDir, c.Target.StateDir, "/var/lib/laravel-deploy/"+c.App)
 
 		svcs := h.Services
 		if h.Services == nil {
@@ -120,21 +109,18 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 		if len(svcs) == 0 {
 			return nil, fmt.Errorf("host %q must assign at least one service", h.Name)
 		}
-		for _, sName := range svcs {
-			serviceHostCounts[sName]++
-		}
 
 		nodeTarget := TargetConfig{
 			Name:        c.Target.Name,
 			Dir:         c.Target.Dir,
-			Host:        h.Host,
+			Host:        hostAddr,
 			SSHPort:     sshPort,
 			SSHKey:      cmp.Or(h.SSHKey, c.Target.SSHKey),
 			ProxyJump:   proxyJump,
-			RemoteDir:   remoteDir,
-			StateDir:    stateDir,
-			ServiceUser: cmp.Or(h.ServiceUser, c.Target.ServiceUser, c.App),
-			DeployBin:   cmp.Or(h.DeployBin, c.Target.DeployBin, "/usr/local/bin/laravel-deploy"),
+			RemoteDir:   cmp.Or(strings.TrimSpace(h.RemoteDir), c.Target.RemoteDir, "/var/www/"+c.App),
+			StateDir:    cmp.Or(strings.TrimSpace(h.StateDir), c.Target.StateDir, "/var/lib/laravel-deploy/"+c.App),
+			ServiceUser: cmp.Or(strings.TrimSpace(h.ServiceUser), c.Target.ServiceUser, c.App),
+			DeployBin:   cmp.Or(strings.TrimSpace(h.DeployBin), c.Target.DeployBin, "/usr/local/bin/laravel-deploy"),
 			EnvFile:     cmp.Or(h.EnvFile, c.Target.EnvFile),
 		}
 
@@ -146,13 +132,6 @@ func (c *Config) ResolveHosts(filterName string) ([]ResolvedHost, error) {
 			Primary:   isPrimary,
 			Overrides: h.Overrides,
 		})
-	}
-
-	for svcName, count := range serviceHostCounts {
-		if count > 1 && c.Services[svcName].Mode == ModeSchedule {
-			slog.Warn("config: schedule service enabled on multiple hosts, ensure distributed lock is configured",
-				"service", svcName, "hosts", count)
-		}
 	}
 
 	if filterName == "" {
@@ -178,7 +157,7 @@ func (c *Config) ConfigForHost(rh ResolvedHost) (*Config, error) {
 		if !ok {
 			return nil, fmt.Errorf("host %q references unknown service %q", rh.Name, svcName)
 		}
-		allowed[svcName] = svc
+		allowed[svcName] = cloneService(svc)
 	}
 	if err := applyOverrides(allowed, rh.Overrides, fmt.Sprintf("host %q", rh.Name)); err != nil {
 		return nil, err
@@ -239,6 +218,24 @@ func (c *Config) BuildDaemonSpec() DaemonSpec {
 	return spec
 }
 
+func cloneServices(src map[string]ServiceConfig) map[string]ServiceConfig {
+	out := make(map[string]ServiceConfig, len(src))
+	for k, v := range src {
+		out[k] = cloneService(v)
+	}
+	return out
+}
+
+func cloneService(svc ServiceConfig) ServiceConfig {
+	svc.Command = slices.Clone(svc.Command)
+	svc.Env = maps.Clone(svc.Env)
+	if svc.Streaming != nil {
+		v := *svc.Streaming
+		svc.Streaming = &v
+	}
+	return svc
+}
+
 func applyOverrides(services map[string]ServiceConfig, overrides map[string]ServiceOverride, scope string) error {
 	for svcName, ov := range overrides {
 		svc, ok := services[svcName]
@@ -246,7 +243,7 @@ func applyOverrides(services map[string]ServiceConfig, overrides map[string]Serv
 			return fmt.Errorf("%s overrides unknown or unassigned service %q", scope, svcName)
 		}
 		if len(ov.Command) > 0 {
-			svc.Command = append([]string(nil), ov.Command...)
+			svc.Command = slices.Clone(ov.Command)
 		}
 		if ov.Replicas != nil {
 			svc.Replicas = *ov.Replicas
@@ -268,12 +265,12 @@ func applyOverrides(services map[string]ServiceConfig, overrides map[string]Serv
 			svc.Streaming = &v
 		}
 		if len(ov.Env) > 0 {
-			if svc.Env == nil {
-				svc.Env = make(map[string]string, len(ov.Env))
+			envCopy := maps.Clone(svc.Env)
+			if envCopy == nil {
+				envCopy = make(map[string]string, len(ov.Env))
 			}
-			for k, v := range ov.Env {
-				svc.Env[k] = v
-			}
+			maps.Copy(envCopy, ov.Env)
+			svc.Env = envCopy
 		}
 		services[svcName] = svc
 	}

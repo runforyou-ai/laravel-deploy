@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -23,18 +22,11 @@ var Version = "dev"
 type rootOptions struct {
 	configPath string
 	verbose    bool
-}
-
-func (o *rootOptions) loadConfig() (*config.Config, error) {
-	return config.Load(o.configPath)
-}
-
-func (o *rootOptions) loadTargetConfig(target string) (*config.Config, error) {
-	return config.LoadWithTarget(o.configPath, target)
+	stderr     io.Writer
 }
 
 func (o *rootOptions) loadRequiredTargetConfig(explicit string) (*config.Config, string, error) {
-	cfg, err := o.loadConfig()
+	cfg, err := config.Load(o.configPath)
 	if err != nil {
 		return nil, "", err
 	}
@@ -42,16 +34,18 @@ func (o *rootOptions) loadRequiredTargetConfig(explicit string) (*config.Config,
 	if err != nil {
 		return nil, "", err
 	}
-	loaded, err := o.loadTargetConfig(targetName)
+	loaded, err := cfg.LoadTarget(targetName)
 	if err != nil {
 		return nil, "", err
 	}
 	return loaded, targetName, nil
 }
 
-func (o *rootOptions) newDeployer(out io.Writer) *remote.Deployer {
+func (o *rootOptions) newDeployer(out, errOut io.Writer) *remote.Deployer {
 	d := remote.NewDeployer(nil)
 	d.Reporter = ui.NewPrinter(out)
+	d.Stdout = out
+	d.Stderr = errOut
 	d.BinaryResolver = func(ctx context.Context, goarch string) (string, func(), error) {
 		return release.NewClient().ResolveRemoteBinary(ctx, Version, goarch)
 	}
@@ -79,12 +73,12 @@ func ExecuteArgs(args []string, stdout, stderr io.Writer) int {
 }
 
 func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
-	opts := &rootOptions{}
+	opts := &rootOptions{stderr: stderr}
 
 	root := &cobra.Command{
 		Use:           "laravel-deploy",
 		Short:         "面向 Laravel Go 的 systemd 沙箱与零停机部署工具",
-		Long:          "laravel-deploy 将 Laravel Go 静态二进制与 systemd 无 Shell 沙箱、Unix Socket 控制面及 SSE 零停机切流结合，实现单二进制免 sudo 日常发布。",
+		Long:          "laravel-deploy 将 Laravel Go 静态二进制与 systemd 只读沙箱、Unix Socket 控制面及 SSE 零停机切流结合，通过普通部署账号与控制面通道完成日常发布与运维。",
 		Version:       Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -120,7 +114,7 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 		newEnvCmd(opts),
 		newRenderCmd(opts),
 		newUpgradeCmd(),
-		newServeCmd(),
+		newServeCmd(opts),
 		newCtlCmd(),
 		newExecShimCmd(),
 	)
@@ -136,13 +130,4 @@ type remoteFlags struct {
 func (f *remoteFlags) bind(cmd *cobra.Command) {
 	cmd.Flags().StringVarP(&f.target, "target", "t", "", "部署目标环境名称（位于 deploy/targets/<target>/）")
 	cmd.Flags().StringVar(&f.host, "host", "", "多节点目标中限定操作的单个节点名称")
-}
-
-func hasDoctorFailure(checks []remote.DoctorCheck) error {
-	for _, chk := range checks {
-		if chk.Status == remote.DoctorFail {
-			return errors.New("doctor 检测到阻塞问题，请按提示处理后重试")
-		}
-	}
-	return nil
 }

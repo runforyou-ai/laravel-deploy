@@ -1,8 +1,5 @@
-/laravel-deploy
-/laravel-deploy.exe
-*.pkg
-*.log
-/dist/
-/tmp/
-/deploy/targets/*
-!/deploy/targets/.gitkeep
+laravel-deploy
+laravel-deploy-*
+*.out
+.laravel-deploy/
+deploy/targets/*/.env

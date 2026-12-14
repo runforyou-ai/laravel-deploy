@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 
 	"github.com/runforyou-ai/laravel-deploy/internal/config"
@@ -11,7 +12,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func newServeCmd() *cobra.Command {
+func newServeCmd(opts *rootOptions) *cobra.Command {
 	var specEncoded string
 
 	cmd := &cobra.Command{
@@ -20,6 +21,13 @@ func newServeCmd() *cobra.Command {
 		Hidden: true,
 		Args:   cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			// 守护进程默认记录 Info 级生命周期日志至 journald，传入 -v 时输出 Debug 级日志。
+			level := slog.LevelInfo
+			if opts.verbose {
+				level = slog.LevelDebug
+			}
+			slog.SetDefault(slog.New(slog.NewTextHandler(opts.stderr, &slog.HandlerOptions{Level: level})))
+
 			raw := specEncoded
 			if raw == "" {
 				raw = os.Getenv("LARAVEL_DEPLOY_SPEC")
@@ -55,7 +63,7 @@ func newCtlCmd() *cobra.Command {
 
 	ctlCmd := &cobra.Command{
 		Use:    "ctl",
-		Short:  "通过控制面 Unix Domain Socket 执行免 sudo 远端操作",
+		Short:  "通过控制面 Unix Domain Socket 执行远端控制操作",
 		Hidden: true,
 	}
 	ctlCmd.PersistentFlags().StringVar(&app, "app", "", "应用名称")
@@ -157,7 +165,7 @@ func newExecShimCmd() *cobra.Command {
 	var specPath string
 	cmd := &cobra.Command{
 		Use:    "_exec-shim",
-		Short:  "在无 Shell 沙箱内安全执行应用命令",
+		Short:  "在只读沙箱内通过 syscall.Exec 直接执行应用命令",
 		Hidden: true,
 		Args:   cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {

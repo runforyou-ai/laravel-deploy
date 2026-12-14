@@ -43,7 +43,7 @@ func TestRenderAllGeneratesSandboxedUnitsAndPolkit(t *testing.T) {
 		},
 	}
 
-	bundle, err := RenderAll(cfg, UnitOptions{})
+	bundle, err := RenderAll(cfg)
 	if err != nil {
 		t.Fatalf("RenderAll failed: %v", err)
 	}
@@ -102,5 +102,8 @@ func TestRenderAllGeneratesSandboxedUnitsAndPolkit(t *testing.T) {
 
 	if !strings.Contains(bundle.PolkitRule, `"omi-router-ctl"`) || !strings.Contains(bundle.PolkitRule, `"omi-router-web-"`) {
 		t.Fatalf("unexpected polkit rule:\n%s", bundle.PolkitRule)
+	}
+	if got := quoteSystemdValue("rate=50%"); got != "rate=50%%" {
+		t.Fatalf("expected %% escaped to %%%% in systemd value, got %q", got)
 	}
 }

@@ -154,11 +154,6 @@ func (b *Backend) InFlight() int64 {
 	return b.inFlight.Load()
 }
 
-// CloseIdleConnections 关闭空闲长连接。
-func (b *Backend) CloseIdleConnections() {
-	b.Transport.CloseIdleConnections()
-}
-
 // WaitDrain 等待该后端上的全部在途请求排空，或直到 ctx 超时。
 func (b *Backend) WaitDrain(ctx context.Context) error {
 	done := make(chan struct{})

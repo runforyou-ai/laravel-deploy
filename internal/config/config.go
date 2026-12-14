@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"os"
@@ -14,7 +15,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +30,11 @@ const (
 
 var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
+// ValidName 返回名称是否符合应用、服务、目标或节点命名规范。
+func ValidName(s string) bool {
+	return validName.MatchString(s)
+}
+
 // Duration 支持 YAML 时长字符串（如 "30s"、"2m"）。
 type Duration time.Duration
 
@@ -44,11 +49,6 @@ func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
 	}
 	*d = Duration(parsed)
 	return nil
-}
-
-// MarshalYAML 将时长序列化为标准字符串。
-func (d Duration) MarshalYAML() (any, error) {
-	return time.Duration(d).String(), nil
 }
 
 // Std 返回标准库 time.Duration。
@@ -70,21 +70,6 @@ func (b *ByteSize) UnmarshalYAML(value *yaml.Node) error {
 	}
 	*b = parsed
 	return nil
-}
-
-// MarshalYAML 将字节大小序列化为易读字符串。
-func (b ByteSize) MarshalYAML() (any, error) {
-	v := int64(b)
-	switch {
-	case v > 0 && v%(1<<30) == 0:
-		return fmt.Sprintf("%dGiB", v/(1<<30)), nil
-	case v > 0 && v%(1<<20) == 0:
-		return fmt.Sprintf("%dMiB", v/(1<<20)), nil
-	case v > 0 && v%(1<<10) == 0:
-		return fmt.Sprintf("%dKiB", v/(1<<10)), nil
-	default:
-		return strconv.FormatInt(v, 10), nil
-	}
 }
 
 // ParseByteSize 解析字节数或带单位字符串。
@@ -249,8 +234,17 @@ func LoadWithTarget(rootPath, targetName string) (*Config, error) {
 	if strings.TrimSpace(targetName) == "" {
 		return cfg, nil
 	}
+	return cfg.LoadTarget(targetName)
+}
 
-	targetPath := filepath.Join(cfg.ConfigDir, "deploy", "targets", targetName, "laravel-deploy.yaml")
+// LoadTarget 基于已加载的主配置合并并校验指定目标配置，返回独立配置副本。
+func (c *Config) LoadTarget(targetName string) (*Config, error) {
+	targetName = strings.TrimSpace(targetName)
+	if !validName.MatchString(targetName) {
+		return nil, fmt.Errorf("invalid target name %q: must match %s", targetName, validName.String())
+	}
+
+	targetPath := filepath.Join(c.ConfigDir, "deploy", "targets", targetName, "laravel-deploy.yaml")
 	data, err := os.ReadFile(targetPath)
 	if err != nil {
 		return nil, fmt.Errorf("read target config %s: %w", targetPath, err)
@@ -259,34 +253,19 @@ func LoadWithTarget(rootPath, targetName string) (*Config, error) {
 	if err := decodeStrictYAML(data, &target); err != nil {
 		return nil, fmt.Errorf("parse target config %s: %w", targetPath, err)
 	}
+
+	cfg := *c
+	cfg.Services = cloneServices(c.Services)
+	cfg.SharedDirs = append([]string(nil), c.SharedDirs...)
+
 	target.Name = targetName
 	target.Dir = filepath.Dir(targetPath)
-
 	if appName := strings.TrimSpace(target.App); appName != "" {
 		cfg.App = appName
 	}
-	if target.SSHPort == 0 {
-		target.SSHPort = 22
-	}
-	if len(target.Hosts) == 0 && strings.TrimSpace(target.RemoteDir) == "" {
-		target.RemoteDir = "/var/www/" + cfg.App
-	}
-	if strings.TrimSpace(target.StateDir) == "" {
-		target.StateDir = "/var/lib/laravel-deploy/" + cfg.App
-	}
-	if strings.TrimSpace(target.ServiceUser) == "" {
-		target.ServiceUser = cfg.App
-	}
-	if target.DeployBin == "" {
-		target.DeployBin = "/usr/local/bin/laravel-deploy"
-	}
-	target.ProxyJump = strings.TrimSpace(target.ProxyJump)
-	if target.SSHKey != "" && !filepath.IsAbs(target.SSHKey) {
-		target.SSHKey = filepath.Join(target.Dir, target.SSHKey)
-	}
-	if target.EnvFile != "" && !filepath.IsAbs(target.EnvFile) {
-		target.EnvFile = filepath.Join(target.Dir, target.EnvFile)
-	} else if target.EnvFile == "" {
+
+	normalizeTarget(cfg.App, &target)
+	if target.EnvFile == "" {
 		autoEnv := filepath.Join(target.Dir, ".env")
 		if info, err := os.Stat(autoEnv); err == nil && info.Mode().IsRegular() {
 			target.EnvFile = autoEnv
@@ -294,7 +273,12 @@ func LoadWithTarget(rootPath, targetName string) (*Config, error) {
 	}
 	for i := range target.Hosts {
 		h := &target.Hosts[i]
+		h.Host = strings.TrimSpace(h.Host)
 		h.ProxyJump = strings.TrimSpace(h.ProxyJump)
+		h.RemoteDir = strings.TrimSpace(h.RemoteDir)
+		h.StateDir = strings.TrimSpace(h.StateDir)
+		h.ServiceUser = strings.TrimSpace(h.ServiceUser)
+		h.DeployBin = strings.TrimSpace(h.DeployBin)
 		if h.SSHKey != "" && !filepath.IsAbs(h.SSHKey) {
 			h.SSHKey = filepath.Join(target.Dir, h.SSHKey)
 		}
@@ -311,10 +295,56 @@ func LoadWithTarget(rootPath, targetName string) (*Config, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	if _, err := cfg.ResolveHosts(""); err != nil {
+	hosts, err := cfg.ResolveHosts("")
+	if err != nil {
 		return nil, err
 	}
-	return cfg, nil
+	serviceHostCounts := make(map[string]int)
+	for _, h := range hosts {
+		if _, err := cfg.ConfigForHost(h); err != nil {
+			return nil, err
+		}
+		for _, sName := range h.Services {
+			serviceHostCounts[sName]++
+		}
+	}
+	for svcName, count := range serviceHostCounts {
+		if count > 1 && cfg.Services[svcName].Mode == ModeSchedule {
+			slog.Warn("config: schedule service enabled on multiple hosts, ensure distributed lock is configured",
+				"service", svcName, "hosts", count)
+		}
+	}
+	return &cfg, nil
+}
+
+func normalizeTarget(app string, t *TargetConfig) {
+	t.Host = strings.TrimSpace(t.Host)
+	t.ProxyJump = strings.TrimSpace(t.ProxyJump)
+	t.RemoteDir = strings.TrimSpace(t.RemoteDir)
+	t.StateDir = strings.TrimSpace(t.StateDir)
+	t.ServiceUser = strings.TrimSpace(t.ServiceUser)
+	t.DeployBin = strings.TrimSpace(t.DeployBin)
+	if t.SSHPort == 0 {
+		t.SSHPort = 22
+	}
+	if len(t.Hosts) == 0 && t.RemoteDir == "" {
+		t.RemoteDir = "/var/www/" + app
+	}
+	if t.StateDir == "" {
+		t.StateDir = "/var/lib/laravel-deploy/" + app
+	}
+	if t.ServiceUser == "" {
+		t.ServiceUser = app
+	}
+	if t.DeployBin == "" {
+		t.DeployBin = "/usr/local/bin/laravel-deploy"
+	}
+	if t.SSHKey != "" && !filepath.IsAbs(t.SSHKey) && t.Dir != "" {
+		t.SSHKey = filepath.Join(t.Dir, t.SSHKey)
+	}
+	if t.EnvFile != "" && !filepath.IsAbs(t.EnvFile) && t.Dir != "" {
+		t.EnvFile = filepath.Join(t.Dir, t.EnvFile)
+	}
 }
 
 // DiscoverTargets 扫描 deploy/targets/*/laravel-deploy.yaml 并返回排序后的目标名称。
@@ -492,6 +522,19 @@ func (c *Config) Validate() error {
 		}
 		if svc.Nice < -20 || svc.Nice > 19 {
 			return fmt.Errorf("service %q nice must be between -20 and 19, got %d", name, svc.Nice)
+		}
+		for _, arg := range svc.Command {
+			if strings.ContainsAny(arg, "\r\n") {
+				return fmt.Errorf("service %q command argument cannot contain newline", name)
+			}
+		}
+		for k, v := range svc.Env {
+			if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "=\r\n") {
+				return fmt.Errorf("service %q invalid env key %q", name, k)
+			}
+			if strings.ContainsAny(v, "\r\n") {
+				return fmt.Errorf("service %q env %q value cannot contain newline", name, k)
+			}
 		}
 	}
 	return nil

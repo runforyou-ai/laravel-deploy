@@ -13,14 +13,6 @@ import (
 	"github.com/runforyou-ai/laravel-deploy/internal/config"
 )
 
-// UnitOptions 定义生成 systemd unit 与 polkit 规则时的路径及用户参数。
-type UnitOptions struct {
-	DeployBin   string
-	AppDir      string
-	StateDir    string
-	ServiceUser string
-}
-
 // UnitBundle 包含单个节点需要安装的全部 systemd unit、timer 与 polkit 规则。
 type UnitBundle struct {
 	Units      map[string]string
@@ -65,11 +57,11 @@ func ExecUnitName(app, runID string) string {
 }
 
 // RenderAll 根据节点配置生成控制面与全部业务沙箱模板 unit 及最小 polkit 授权规则。
-func RenderAll(cfg *config.Config, opt UnitOptions) (UnitBundle, error) {
-	deployBin := cmp.Or(opt.DeployBin, cfg.Target.DeployBin, "/usr/local/bin/laravel-deploy")
-	appDir := filepath.ToSlash(cmp.Or(opt.AppDir, cfg.Target.RemoteDir, "/var/www/"+cfg.App))
-	stateDir := filepath.ToSlash(cmp.Or(opt.StateDir, cfg.Target.StateDir, "/var/lib/laravel-deploy/"+cfg.App))
-	serviceUser := cmp.Or(opt.ServiceUser, cfg.Target.ServiceUser, cfg.App)
+func RenderAll(cfg *config.Config) (UnitBundle, error) {
+	deployBin := cmp.Or(cfg.Target.DeployBin, "/usr/local/bin/laravel-deploy")
+	appDir := filepath.ToSlash(cmp.Or(cfg.Target.RemoteDir, "/var/www/"+cfg.App))
+	stateDir := filepath.ToSlash(cmp.Or(cfg.Target.StateDir, "/var/lib/laravel-deploy/"+cfg.App))
+	serviceUser := cmp.Or(cfg.Target.ServiceUser, cfg.App)
 	controlUser := config.ControlUser(serviceUser)
 
 	spec := cfg.BuildDaemonSpec()
@@ -315,7 +307,7 @@ func writeResourceAndSandbox(b *strings.Builder, sharedDirs []string, svc config
 	fmt.Fprintf(b, "OOMScoreAdjust=0\n")
 	fmt.Fprintf(b, "LimitNOFILE=65536\n")
 
-	// 无 Shell 只读 Distroless 沙箱：仅绑定只读版本目录、TLS/DNS/时区数据及显式声明的可写持久化目录。
+	// 只读 Distroless 沙箱：以空只读根文件系统启动，仅绑定只读版本目录、TLS/DNS/时区数据及显式声明的可写持久化目录（挂载为 NoExec）。
 	roPaths := []string{
 		stateDir + "/releases",
 		stateDir + "/links",
@@ -389,10 +381,11 @@ func joinSystemdArgs(args []string) string {
 }
 
 func quoteSystemdValue(s string) string {
-	if s != "" && !strings.ContainsAny(s, " \t\n\"'\\") {
-		return s
+	escaped := strings.ReplaceAll(s, "%", "%%")
+	if escaped != "" && !strings.ContainsAny(escaped, " \t\n\r\"'\\") {
+		return escaped
 	}
-	escaped := strings.ReplaceAll(s, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `\`, `\\`)
 	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
 	return `"` + escaped + `"`
 }

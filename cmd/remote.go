@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,7 +31,7 @@ func newDoctorCmd(opts *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			checks, err := opts.newDeployer(cmd.OutOrStdout()).Doctor(cmd.Context(), cfg, rf.host)
+			checks, err := opts.newDeployer(cmd.OutOrStdout(), cmd.ErrOrStderr()).Doctor(cmd.Context(), cfg, rf.host)
 			if err != nil {
 				return err
 			}
@@ -75,6 +74,15 @@ func newDoctorCmd(opts *rootOptions) *cobra.Command {
 	return cmd
 }
 
+func hasDoctorFailure(checks []remote.DoctorCheck) error {
+	for _, chk := range checks {
+		if chk.Status == remote.DoctorFail {
+			return errors.New("doctor 检测到阻塞问题，请按提示处理后重试")
+		}
+	}
+	return nil
+}
+
 func newInitCmd(opts *rootOptions) *cobra.Command {
 	var rf remoteFlags
 	var deployBinPath string
@@ -90,14 +98,14 @@ func newInitCmd(opts *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := opts.newDeployer(cmd.OutOrStdout()).Init(cmd.Context(), cfg, remote.InitOptions{
+			if err := opts.newDeployer(cmd.OutOrStdout(), cmd.ErrOrStderr()).Init(cmd.Context(), cfg, remote.InitOptions{
 				HostFilter:    rf.host,
 				DeployBinPath: deployBinPath,
 				UpgradeDeploy: upgradeDeploy,
 			}); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "初始化完成: %s -> %s（后续 deploy/status/logs/exec/env 均免 sudo）\n", cfg.App, targetName)
+			fmt.Fprintf(cmd.OutOrStdout(), "初始化完成: %s -> %s（后续日常操作通过控制面 Unix Socket 与 journald 执行）\n", cfg.App, targetName)
 			return nil
 		},
 	}
@@ -115,10 +123,10 @@ func newDeployCmd(opts *rootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "deploy",
 		GroupID: "remote",
-		Short:   "免 sudo 流式推送版本产物并按 hosts 顺序零停机滚动发布",
+		Short:   "通过 SSH 管道流式推送版本产物并按 hosts 顺序零停机滚动发布",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			baseCfg, err := opts.loadConfig()
+			baseCfg, err := config.Load(opts.configPath)
 			if err != nil {
 				return err
 			}
@@ -132,7 +140,7 @@ func newDeployCmd(opts *rootOptions) *cobra.Command {
 
 			targetCfgs := make([]*config.Config, 0, len(targets))
 			for _, name := range targets {
-				cfg, err := opts.loadTargetConfig(name)
+				cfg, err := baseCfg.LoadTarget(name)
 				if err != nil {
 					return err
 				}
@@ -140,6 +148,7 @@ func newDeployCmd(opts *rootOptions) *cobra.Command {
 			}
 
 			out := cmd.OutOrStdout()
+			errOut := cmd.ErrOrStderr()
 			printer := ui.NewPrinter(out)
 			sharedArchive := archivePath
 			sharedReleaseID := ""
@@ -150,6 +159,8 @@ func newDeployCmd(opts *rootOptions) *cobra.Command {
 					art, err = build.BuildArchive(cmd.Context(), baseCfg, build.Options{
 						GitHash:   gitHash,
 						SkipBuild: skipBuild,
+						Stdout:    out,
+						Stderr:    errOut,
 					})
 					return err
 				}); err != nil {
@@ -160,7 +171,7 @@ func newDeployCmd(opts *rootOptions) *cobra.Command {
 				sharedReleaseID = art.ReleaseID
 			}
 
-			deployer := opts.newDeployer(out)
+			deployer := opts.newDeployer(out, errOut)
 			for i, name := range targets {
 				cfg := targetCfgs[i]
 				if len(targets) > 1 {
@@ -184,7 +195,7 @@ func newDeployCmd(opts *rootOptions) *cobra.Command {
 	rf.bind(cmd)
 	cmd.Flags().BoolVar(&deployAll, "all", false, "按字母顺序顺次发布 deploy/targets/ 下的全部目标")
 	cmd.Flags().StringVar(&archivePath, "archive", "", "直接发布指定的本地 tar.gz 产物")
-	cmd.Flags().BoolVar(&skipBuild, "skip-build", false, "跳过 build.command 直接打包现有 app 与 public")
+	cmd.Flags().BoolVar(&skipBuild, "skip-build", false, "跳过 build.command 直接打包现有 app 与 build.include 产物")
 	cmd.Flags().StringVar(&gitHash, "git-hash", "", "手动指定 Git 提交短哈希")
 	return cmd
 }
@@ -203,7 +214,7 @@ func newStatusCmd(opts *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			results, err := opts.newDeployer(cmd.OutOrStdout()).RemoteStatusHosts(cmd.Context(), cfg, rf.host)
+			results, err := opts.newDeployer(cmd.OutOrStdout(), cmd.ErrOrStderr()).RemoteStatusHosts(cmd.Context(), cfg, rf.host)
 			if err != nil {
 				return err
 			}
@@ -244,14 +255,14 @@ func newLogsCmd(opts *rootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "logs",
 		GroupID: "remote",
-		Short:   "免 sudo 查看应用控制面与全部业务沙箱的 journald 日志",
+		Short:   "通过 journald 查看应用控制面与全部业务沙箱日志",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, _, err := opts.loadRequiredTargetConfig(rf.target)
 			if err != nil {
 				return err
 			}
-			return opts.newDeployer(cmd.OutOrStdout()).RemoteLogs(cmd.Context(), cfg, rf.host, follow, lines)
+			return opts.newDeployer(cmd.OutOrStdout(), cmd.ErrOrStderr()).RemoteLogs(cmd.Context(), cfg, rf.host, follow, lines)
 		},
 	}
 	rf.bind(cmd)
@@ -266,14 +277,14 @@ func newExecCmd(opts *rootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "exec -- <args...>",
 		GroupID: "remote",
-		Short:   "在无 Shell 沙箱内免 sudo 执行当前活跃版本应用命令",
+		Short:   "通过控制面在只读沙箱内执行当前活跃版本应用命令",
 		Args:    cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, _, err := opts.loadRequiredTargetConfig(rf.target)
 			if err != nil {
 				return err
 			}
-			return opts.newDeployer(cmd.OutOrStdout()).RemoteExec(cmd.Context(), cfg, rf.host, args)
+			return opts.newDeployer(cmd.OutOrStdout(), cmd.ErrOrStderr()).RemoteExec(cmd.Context(), cfg, rf.host, args)
 		},
 	}
 	rf.bind(cmd)
@@ -284,21 +295,21 @@ func newEnvCmd(opts *rootOptions) *cobra.Command {
 	envCmd := &cobra.Command{
 		Use:     "env",
 		GroupID: "remote",
-		Short:   "通过控制面免 sudo 推送或拉取生产环境 .env 文件",
+		Short:   "通过控制面 Unix Socket 推送或拉取生产环境 .env 文件",
 	}
 
 	var pushRF remoteFlags
 	var pushFile string
 	pushCmd := &cobra.Command{
 		Use:   "push",
-		Short: "推送本地 .env 至远端控制面隔离目录（0600，业务沙箱不可见）",
+		Short: "推送本地 .env 至远端控制面隔离目录（0600，仅控制面用户与 root 可读）",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, _, err := opts.loadRequiredTargetConfig(pushRF.target)
 			if err != nil {
 				return err
 			}
-			return opts.newDeployer(cmd.OutOrStdout()).PushEnv(cmd.Context(), cfg, pushRF.host, pushFile)
+			return opts.newDeployer(cmd.OutOrStdout(), cmd.ErrOrStderr()).PushEnv(cmd.Context(), cfg, pushRF.host, pushFile)
 		},
 	}
 	pushRF.bind(pushCmd)
@@ -315,16 +326,13 @@ func newEnvCmd(opts *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var buf bytes.Buffer
-			dest, err := opts.newDeployer(cmd.OutOrStdout()).PullEnv(cmd.Context(), cfg, pullRF.host, pullOut, &buf)
+			dest, err := opts.newDeployer(cmd.OutOrStdout(), cmd.ErrOrStderr()).PullEnv(cmd.Context(), cfg, pullRF.host, pullOut, cmd.OutOrStdout())
 			if err != nil {
 				return err
 			}
-			if dest == "-" {
-				_, err = io.Copy(cmd.OutOrStdout(), &buf)
-				return err
+			if dest != "-" {
+				fmt.Fprintf(cmd.OutOrStdout(), "已拉取远端环境变量至 %s\n", dest)
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "已拉取远端环境变量至 %s\n", dest)
 			return nil
 		},
 	}
@@ -344,23 +352,39 @@ func newRenderCmd(opts *rootOptions) *cobra.Command {
 		Short:   "预览该目标节点生成的全部 systemd 沙箱 unit 与 polkit 规则",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := opts.loadConfig()
+			baseCfg, err := config.Load(opts.configPath)
 			if err != nil {
 				return err
 			}
-			renderCfg := cfg
-			if rf.target != "" {
-				renderCfg, err = opts.loadTargetConfig(rf.target)
-				if err != nil {
-					return err
-				}
-			} else if t, resolveErr := config.ResolveTargetName(cfg, ""); resolveErr == nil {
-				renderCfg, err = opts.loadTargetConfig(t)
-				if err != nil {
-					return err
+
+			renderCfg := baseCfg
+			targetName := strings.TrimSpace(rf.target)
+			if targetName == "" {
+				if baseCfg.DefaultTarget != "" {
+					targetName = baseCfg.DefaultTarget
+				} else {
+					targets, discoverErr := config.DiscoverTargets(baseCfg.ConfigDir)
+					if discoverErr != nil {
+						return discoverErr
+					}
+					switch len(targets) {
+					case 0:
+						if rf.host != "" {
+							return errors.New("未找到部署目标，无法使用 --host 筛选节点")
+						}
+					case 1:
+						targetName = targets[0]
+					default:
+						return fmt.Errorf("存在多个部署目标 (%s)，请通过 -t/--target 指定", strings.Join(targets, ", "))
+					}
 				}
 			}
-			if renderCfg.Target.Host != "" || len(renderCfg.Target.Hosts) > 0 {
+
+			if targetName != "" {
+				renderCfg, err = baseCfg.LoadTarget(targetName)
+				if err != nil {
+					return err
+				}
 				hosts, err := renderCfg.ResolveHosts(rf.host)
 				if err != nil {
 					return err
@@ -371,7 +395,7 @@ func newRenderCmd(opts *rootOptions) *cobra.Command {
 				}
 			}
 
-			bundle, err := systemd.RenderAll(renderCfg, systemd.UnitOptions{})
+			bundle, err := systemd.RenderAll(renderCfg)
 			if err != nil {
 				return err
 			}

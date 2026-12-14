@@ -104,11 +104,11 @@ func (f *fakeSystemdCtrl) IsActive(_ context.Context, unit string) bool {
 	return f.activeUnits[unit]
 }
 
-func (f *fakeSystemdCtrl) MainPID(_ context.Context, unit string) int {
+func (f *fakeSystemdCtrl) UnitStateAndPID(_ context.Context, unit string) (bool, int) {
 	if f.IsActive(context.Background(), unit) {
-		return 12345
+		return true, 12345
 	}
-	return 0
+	return false, 0
 }
 
 func (f *fakeSystemdCtrl) ListActive(_ context.Context, _ string) ([]string, error) {
@@ -228,6 +228,12 @@ func TestDaemonUnixSocketZeroDowntimeLifecycle(t *testing.T) {
 	envInfo, err := os.Stat(filepath.Join(stateDir, "env", "app.env"))
 	if err != nil || envInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("expected app.env mode 0600, got %v err=%v", envInfo, err)
+	}
+
+	// 验证超限 .env 文件返回错误而非静默截断。
+	oversized := bytes.Repeat([]byte("A"), maxEnvBodyBytes+10)
+	if err := client.PushEnv(ctx, bytes.NewReader(oversized)); err == nil || !strings.Contains(err.Error(), "413") {
+		t.Fatalf("expected 413 error for oversized env file, got %v", err)
 	}
 
 	// 首次部署 v1。

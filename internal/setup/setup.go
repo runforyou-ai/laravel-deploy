@@ -29,7 +29,6 @@ type Options struct {
 	App         string
 	Services    []string
 	WithMigrate bool
-	HasFrontend bool
 
 	Target      string
 	SSHHost     string
@@ -69,7 +68,6 @@ func DefaultOptions(d DetectedProject) Options {
 		App:         appName,
 		Services:    []string{config.ModeWeb, config.ModeSchedule},
 		WithMigrate: d.HasMigrations,
-		HasFrontend: d.HasFrontend,
 		Target:      "prod",
 		SSHHost:     "ubuntu@127.0.0.1",
 		Arch:        "amd64",
@@ -90,7 +88,7 @@ func PromptInteractive(opts Options) (Options, error) {
 				Description("仅允许小写字母、数字、短横线与下划线").
 				Value(&opts.App).
 				Validate(func(v string) error {
-					if normalizeAppName(v) != v || v == "" {
+					if !config.ValidName(v) {
 						return errors.New("名称仅支持小写字母、数字、- 和 _，且以字母或数字开头")
 					}
 					return nil
@@ -244,7 +242,7 @@ func RenderTargetYAML(opts Options) []byte {
 	return []byte(b.String())
 }
 
-// WriteFiles 写入项目与目标配置并通过 LoadWithTarget 校验合法性。
+// WriteFiles 校验生成的项目与目标配置，校验通过后再落盘写入磁盘。
 func WriteFiles(opts Options) (Result, error) {
 	if opts.Dir == "" {
 		opts.Dir = "."
@@ -262,18 +260,39 @@ func WriteFiles(opts Options) (Result, error) {
 		}
 	}
 
+	projBytes := RenderProjectYAML(opts)
+	targetBytes := RenderTargetYAML(opts)
+
+	// 先在临时目录中完整加载校验，避免非法参数在目标目录残留损坏配置。
+	verifyDir, err := os.MkdirTemp("", "laravel-deploy-setup-verify-*")
+	if err != nil {
+		return Result{}, fmt.Errorf("create verify dir: %w", err)
+	}
+	defer os.RemoveAll(verifyDir)
+
+	verifyProj := filepath.Join(verifyDir, "laravel-deploy.yaml")
+	verifyTargetDir := filepath.Join(verifyDir, "deploy", "targets", opts.Target)
+	if err := os.MkdirAll(verifyTargetDir, 0o755); err != nil {
+		return Result{}, fmt.Errorf("create verify target dir: %w", err)
+	}
+	if err := os.WriteFile(verifyProj, projBytes, 0o644); err != nil {
+		return Result{}, fmt.Errorf("write verify config: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(verifyTargetDir, "laravel-deploy.yaml"), targetBytes, 0o644); err != nil {
+		return Result{}, fmt.Errorf("write verify target config: %w", err)
+	}
+	if _, err := config.LoadWithTarget(verifyProj, opts.Target); err != nil {
+		return Result{}, fmt.Errorf("validate generated config: %w", err)
+	}
+
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		return Result{}, fmt.Errorf("create target dir %s: %w", targetDir, err)
 	}
-	if err := os.WriteFile(projPath, RenderProjectYAML(opts), 0o644); err != nil {
+	if err := os.WriteFile(projPath, projBytes, 0o644); err != nil {
 		return Result{}, fmt.Errorf("write %s: %w", projPath, err)
 	}
-	if err := os.WriteFile(targetPath, RenderTargetYAML(opts), 0o644); err != nil {
+	if err := os.WriteFile(targetPath, targetBytes, 0o644); err != nil {
 		return Result{}, fmt.Errorf("write %s: %w", targetPath, err)
-	}
-
-	if _, err := config.LoadWithTarget(projPath, opts.Target); err != nil {
-		return Result{}, fmt.Errorf("validate generated config: %w", err)
 	}
 
 	updatedGitignore, err := ensureGitignoreEntries(filepath.Join(opts.Dir, ".gitignore"))
@@ -327,7 +346,7 @@ func normalizeAppName(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	s = nonAppNameChars.ReplaceAllString(s, "-")
 	s = strings.Trim(s, "-_")
-	if s == "" || (s[0] < 'a' || s[0] > 'z') && (s[0] < '0' || s[0] > '9') {
+	if s == "" {
 		return "laravel-app"
 	}
 	return s

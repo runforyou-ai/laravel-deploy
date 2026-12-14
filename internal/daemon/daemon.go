@@ -23,6 +23,14 @@ import (
 	"github.com/runforyou-ai/laravel-deploy/internal/systemd"
 )
 
+const maxEnvBodyBytes = 4 << 20
+
+// ExecShimSpec 定义在只读沙箱内通过 syscall.Exec 原地执行应用命令的参数文件格式。
+type ExecShimSpec struct {
+	ReleaseDir string   `json:"release_dir"`
+	Args       []string `json:"args"`
+}
+
 // InstanceStatus 描述单个由 systemd 托管的业务实例状态。
 type InstanceStatus struct {
 	ID        string `json:"id"`
@@ -99,15 +107,12 @@ type workerInstance struct {
 	startedAt time.Time
 }
 
-// Daemon 是极薄的控制面守护进程：承载固定入口反代、Unix Socket 控制接口与 systemd 零停机切流编排。
+// Daemon 是控制面守护进程：承载固定入口反代、Unix Socket 控制接口与 systemd 零停机切流编排。
 type Daemon struct {
 	spec   config.DaemonSpec
 	ctrl   systemd.Controller
 	pool   *proxy.BufferPool
 	health *http.Client
-
-	// HealthProbe 可在单元测试中替换为自定义探活函数。
-	HealthProbe func(ctx context.Context, port int, path string) error
 
 	servers map[string]*proxy.Server
 
@@ -159,7 +164,7 @@ func (d *Daemon) WebListenAddr(name string) string {
 	return ""
 }
 
-// Run 启动前端反代监听、Unix Socket 控制面、恢复既有活跃版本并阻塞直至 ctx 取消。
+// Run 启动前端反代监听、恢复既有活跃版本、开放 Unix Socket 控制面并阻塞直至 ctx 取消。
 func (d *Daemon) Run(ctx context.Context) error {
 	if err := d.ensureDirs(); err != nil {
 		return err
@@ -168,9 +173,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 
+	// 在开放控制面 Socket 之前完成既有活跃版本恢复，避免启动期间与并发发布竞态。
+	if err := d.bootExistingRelease(ctx); err != nil {
+		slog.Warn("daemon: boot existing release failed, waiting for next deploy", "error", err)
+	}
+
 	sockLn, err := listenControlSocket(d.spec.SocketPath)
 	if err != nil {
-		d.closeWebServers()
+		d.shutdownAll()
 		return err
 	}
 	defer os.Remove(d.spec.SocketPath)
@@ -178,6 +188,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	ctlSrv := &http.Server{
 		Handler:           d.buildControlHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 	go func() {
 		if err := ctlSrv.Serve(sockLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -185,16 +196,16 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	}()
 
-	if err := d.bootExistingRelease(ctx); err != nil {
-		slog.Warn("daemon: boot existing release failed, waiting for next deploy", "error", err)
-	}
-
 	d.readyOnce.Do(func() { close(d.readyCh) })
 	if err := systemd.NotifyReady(); err != nil {
 		slog.Warn("daemon: sd_notify READY failed", "error", err)
 	}
 	systemd.StartWatchdog(ctx)
-	slog.Info("daemon: running", "app", d.spec.App, "socket", d.spec.SocketPath, "current_release", d.currentReleaseID)
+
+	d.mu.Lock()
+	curRel := d.currentReleaseID
+	d.mu.Unlock()
+	slog.Info("daemon: running", "app", d.spec.App, "socket", d.spec.SocketPath, "current_release", curRel)
 
 	<-ctx.Done()
 
@@ -204,7 +215,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	slog.Info("daemon: shutting down", "app", d.spec.App)
 
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = ctlSrv.Shutdown(shutCtx)
+	if err := ctlSrv.Shutdown(shutCtx); err != nil {
+		slog.Warn("daemon: control socket server shutdown incomplete", "error", err)
+	}
 	shutCancel()
 
 	d.shutdownAll()
@@ -254,6 +267,9 @@ func (d *Daemon) closeWebServers() {
 }
 
 func (d *Daemon) bootExistingRelease(ctx context.Context) error {
+	d.deployMu.Lock()
+	defer d.deployMu.Unlock()
+
 	relID, relDir, ok := d.readCurrentRelease()
 	if !ok {
 		return nil
@@ -272,11 +288,14 @@ func (d *Daemon) stopStaleManagedUnits(ctx context.Context) {
 	for _, pattern := range []string{d.spec.App + "-web-*.service", d.spec.App + "-worker-*.service"} {
 		units, err := d.ctrl.ListActive(ctx, pattern)
 		if err != nil {
+			slog.Warn("daemon: list stale managed units failed", "pattern", pattern, "error", err)
 			continue
 		}
 		for _, u := range units {
 			slog.Info("daemon: stopping stale instance unit", "unit", u)
-			_ = d.ctrl.Stop(ctx, u)
+			if err := d.ctrl.Stop(ctx, u); err != nil {
+				slog.Warn("daemon: stop stale instance unit failed", "unit", u, "error", err)
+			}
 		}
 	}
 }
@@ -316,9 +335,13 @@ func (d *Daemon) handleDeploy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handlePushEnv(w http.ResponseWriter, r *http.Request) {
-	data, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxEnvBodyBytes+1))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError{Error: fmt.Sprintf("read env body: %v", err)})
+		return
+	}
+	if len(data) > maxEnvBodyBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, apiError{Error: fmt.Sprintf("env file exceeds limit of %d bytes", maxEnvBodyBytes)})
 		return
 	}
 	if err := writeFileAtomic(d.appEnvPath(), data, 0o600); err != nil {
@@ -419,21 +442,26 @@ func (d *Daemon) activateRelease(ctx context.Context, relID, relDir string, runM
 		unit := systemd.MigrateUnitName(d.spec.App, relID)
 		slog.Info("daemon: running database migration", "unit", unit, "release_id", relID)
 		if err := d.ctrl.Start(ctx, unit); err != nil {
-			logs, _ := d.ctrl.UnitLogs(ctx, unit, since)
+			logs, logErr := d.ctrl.UnitLogs(ctx, unit, since)
+			if logErr != nil {
+				slog.Warn("daemon: collect migration logs failed", "unit", unit, "error", logErr)
+			}
 			return fmt.Errorf("migration failed (%s): %s", unit, formatExecErr(err, logs))
 		}
 	}
 
-	// 启动并探活全部新 web 实例，任意失败则回滚新实例，保持旧流量不受影响。
+	// 启动并探活全部新 web 实例；任一实例失败时清理新启动的实例，保留现有活跃实例继续承接流量。
 	type webRolloutPlan struct {
 		spec      config.WebServiceSpec
 		instances []*webInstance
 	}
 	plans := make([]webRolloutPlan, 0, len(d.spec.Webs))
-	rollbackNewWebs := func() {
+	cleanupNewWebs := func() {
 		for _, plan := range plans {
 			for _, inst := range plan.instances {
-				_ = d.ctrl.Stop(context.Background(), inst.unit)
+				if err := d.ctrl.Stop(context.Background(), inst.unit); err != nil {
+					slog.Warn("daemon: stop failed web instance failed", "unit", inst.unit, "error", err)
+				}
 				d.cleanupInstanceFiles(inst.id)
 				d.releaseAndCleanup(inst.releaseID)
 			}
@@ -443,20 +471,29 @@ func (d *Daemon) activateRelease(ctx context.Context, relID, relDir string, runM
 	for _, webSpec := range d.spec.Webs {
 		newInsts := make([]*webInstance, 0, webSpec.Replicas)
 		for replica := 0; replica < webSpec.Replicas; replica++ {
-			inst, err := d.startAndProbeWeb(ctx, webSpec, relID, relDir)
+			inst, err := d.startAndProbeWeb(ctx, webSpec, relID)
 			if err != nil {
 				for _, started := range newInsts {
-					_ = d.ctrl.Stop(context.Background(), started.unit)
+					if stopErr := d.ctrl.Stop(context.Background(), started.unit); stopErr != nil {
+						slog.Warn("daemon: stop partially started web instance failed", "unit", started.unit, "error", stopErr)
+					}
 					d.cleanupInstanceFiles(started.id)
 					d.releaseAndCleanup(started.releaseID)
 				}
-				rollbackNewWebs()
+				cleanupNewWebs()
 				return fmt.Errorf("web service %q failed readiness: %w", webSpec.Name, err)
 			}
 			newInsts = append(newInsts, inst)
 		}
 		plans = append(plans, webRolloutPlan{spec: webSpec, instances: newInsts})
 	}
+
+	// 原子更新 links/current 与 public 软链，在 web 切流前确认落盘成功。
+	if err := replaceSymlink(d.currentLinkPath(), relDir); err != nil {
+		cleanupNewWebs()
+		return fmt.Errorf("update current symlink: %w", err)
+	}
+	d.updatePublicSymlink(relDir)
 
 	// 原子切流全部 web 服务，并在后台排空停止旧实例。
 	for _, plan := range plans {
@@ -475,9 +512,6 @@ func (d *Daemon) activateRelease(ctx context.Context, relID, relDir string, runM
 		d.mu.Unlock()
 
 		timeout := time.Duration(plan.spec.ShutdownMs) * time.Millisecond
-		if timeout <= 0 {
-			timeout = 30 * time.Second
-		}
 		for _, old := range oldInsts {
 			d.drainWG.Add(1)
 			go func(item *webInstance, drainTimeout time.Duration) {
@@ -487,14 +521,23 @@ func (d *Daemon) activateRelease(ctx context.Context, relID, relDir string, runM
 		}
 	}
 
-	// 切换全部 worker 服务：先停旧副本再拉起新副本。
+	d.mu.Lock()
+	prevReleaseID := d.currentReleaseID
+	d.currentReleaseID = relID
+	d.updatedAt = time.Now().UTC()
+	d.mu.Unlock()
+
+	// 切换全部 worker 服务：先停旧副本并清空记录，再拉起新副本；失败时清理本轮已启动的新副本。
 	for _, workerSpec := range d.spec.Workers {
 		d.mu.Lock()
 		oldWorkers := d.activeWorkers[workerSpec.Name]
+		d.activeWorkers[workerSpec.Name] = nil
 		d.mu.Unlock()
 
 		for _, old := range oldWorkers {
-			_ = d.ctrl.Stop(ctx, old.unit)
+			if err := d.ctrl.Stop(ctx, old.unit); err != nil {
+				slog.Warn("daemon: stop old worker unit failed", "unit", old.unit, "error", err)
+			}
 			d.cleanupInstanceFiles(old.id)
 			d.releaseAndCleanup(old.releaseID)
 		}
@@ -503,6 +546,16 @@ func (d *Daemon) activateRelease(ctx context.Context, relID, relDir string, runM
 		for replica := 0; replica < workerSpec.Replicas; replica++ {
 			inst, err := d.startWorker(ctx, workerSpec, relID)
 			if err != nil {
+				for _, started := range newWorkers {
+					if stopErr := d.ctrl.Stop(context.Background(), started.unit); stopErr != nil {
+						slog.Warn("daemon: stop partially started worker failed", "unit", started.unit, "error", stopErr)
+					}
+					d.cleanupInstanceFiles(started.id)
+					d.releaseAndCleanup(started.releaseID)
+				}
+				if prevReleaseID != "" && prevReleaseID != relID {
+					d.releaseAndCleanup(prevReleaseID)
+				}
 				return fmt.Errorf("worker service %q failed to start: %w", workerSpec.Name, err)
 			}
 			newWorkers = append(newWorkers, inst)
@@ -512,25 +565,13 @@ func (d *Daemon) activateRelease(ctx context.Context, relID, relDir string, runM
 		d.mu.Unlock()
 	}
 
-	// 原子更新 links/current 与 public 软链，供 schedule.timer 与 exec 自动切换到新版本。
-	if err := replaceSymlink(d.currentLinkPath(), relDir); err != nil {
-		return fmt.Errorf("update current symlink: %w", err)
-	}
-	d.updatePublicSymlink(relDir)
-
-	d.mu.Lock()
-	prevReleaseID := d.currentReleaseID
-	d.currentReleaseID = relID
-	d.updatedAt = time.Now().UTC()
-	d.mu.Unlock()
-
 	if prevReleaseID != "" && prevReleaseID != relID {
 		d.releaseAndCleanup(prevReleaseID)
 	}
 	return nil
 }
 
-func (d *Daemon) startAndProbeWeb(ctx context.Context, web config.WebServiceSpec, relID, _ string) (*webInstance, error) {
+func (d *Daemon) startAndProbeWeb(ctx context.Context, web config.WebServiceSpec, relID string) (*webInstance, error) {
 	port, err := reserveLocalPort()
 	if err != nil {
 		return nil, err
@@ -553,7 +594,9 @@ func (d *Daemon) startAndProbeWeb(ctx context.Context, web config.WebServiceSpec
 	}
 
 	if err := d.waitWebHealthy(ctx, unit, port, web); err != nil {
-		_ = d.ctrl.Stop(context.Background(), unit)
+		if stopErr := d.ctrl.Stop(context.Background(), unit); stopErr != nil {
+			slog.Warn("daemon: stop unhealthy web unit failed", "unit", unit, "error", stopErr)
+		}
 		d.cleanupInstanceFiles(instID)
 		return nil, err
 	}
@@ -561,7 +604,9 @@ func (d *Daemon) startAndProbeWeb(ctx context.Context, web config.WebServiceSpec
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	backend, err := proxy.NewBackend(instID, addr, web.Streaming, d.pool)
 	if err != nil {
-		_ = d.ctrl.Stop(context.Background(), unit)
+		if stopErr := d.ctrl.Stop(context.Background(), unit); stopErr != nil {
+			slog.Warn("daemon: stop web unit after backend init error failed", "unit", unit, "error", stopErr)
+		}
 		d.cleanupInstanceFiles(instID)
 		return nil, err
 	}
@@ -604,29 +649,21 @@ func (d *Daemon) startWorker(ctx context.Context, worker config.WorkerSpec, relI
 
 func (d *Daemon) waitWebHealthy(ctx context.Context, unit string, port int, web config.WebServiceSpec) error {
 	timeout := time.Duration(web.HealthTimeoutMs) * time.Millisecond
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
 	interval := time.Duration(web.HealthIntvMs) * time.Millisecond
-	if interval <= 0 {
-		interval = 200 * time.Millisecond
-	}
-
-	probeFn := d.HealthProbe
-	if probeFn == nil {
-		probeFn = d.probeHTTP
-	}
 
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for time.Now().Before(deadline) {
-		if err := probeFn(ctx, port, web.HealthPath); err == nil {
+		if err := d.probeHTTP(ctx, port, web.HealthPath); err == nil {
 			return nil
 		} else {
 			lastErr = err
 		}
 		if !d.ctrl.IsActive(ctx, unit) {
-			logs, _ := d.ctrl.UnitLogs(ctx, unit, time.Now().Add(-30*time.Second).Unix())
+			logs, logErr := d.ctrl.UnitLogs(ctx, unit, time.Now().Add(-30*time.Second).Unix())
+			if logErr != nil {
+				slog.Warn("daemon: collect exited web unit logs failed", "unit", unit, "error", logErr)
+			}
 			return fmt.Errorf("unit %s exited before becoming healthy (%s)", unit, strings.TrimSpace(logs))
 		}
 		select {
@@ -676,13 +713,19 @@ func (d *Daemon) drainAndStopWeb(inst *webInstance, timeout time.Duration) {
 	slog.Info("daemon: drained and stopped old web unit", "unit", inst.unit, "release_id", inst.releaseID)
 }
 
-// ExecCommand 在无 Shell 沙箱化的 systemd oneshot unit 中执行当前版本应用命令并返回输出。
+// ExecCommand 在只读沙箱化的 systemd oneshot unit 中执行当前版本应用命令并返回输出。
 func (d *Daemon) ExecCommand(ctx context.Context, args []string) (string, error) {
-	relID, relDir, ok := d.readCurrentRelease()
-	if !ok {
+	d.mu.Lock()
+	relID := d.currentReleaseID
+	if relID == "" {
+		d.mu.Unlock()
 		return "", errors.New("no active release available")
 	}
+	d.releaseRefs[relID]++
+	d.mu.Unlock()
+	defer d.releaseAndCleanup(relID)
 
+	relDir := filepath.Join(d.spec.StateDir, "releases", relID)
 	runID := fmt.Sprintf("x%d", d.seq.Add(1))
 	specPath := filepath.Join(d.spec.StateDir, "specs", runID+".json")
 	specData, err := json.Marshal(ExecShimSpec{
@@ -701,7 +744,13 @@ func (d *Daemon) ExecCommand(ctx context.Context, args []string) (string, error)
 	unit := systemd.ExecUnitName(d.spec.App, runID)
 	slog.Info("daemon: running exec unit", "unit", unit, "release_id", relID, "args", args)
 	startErr := d.ctrl.Start(ctx, unit)
-	logs, _ := d.ctrl.UnitLogs(ctx, unit, since)
+	logs, logErr := d.ctrl.UnitLogs(ctx, unit, since)
+	if logErr != nil {
+		slog.Warn("daemon: collect exec unit logs failed", "unit", unit, "error", logErr)
+		if startErr == nil {
+			return logs, fmt.Errorf("command succeeded but failed to read journald logs: %w", logErr)
+		}
+	}
 	return logs, startErr
 }
 
@@ -729,11 +778,12 @@ func (d *Daemon) Status(ctx context.Context) StatusResponse {
 	for _, web := range d.spec.Webs {
 		st := ServiceStatus{Mode: config.ModeWeb, Listen: web.Listen}
 		for _, inst := range websCopy[web.Name] {
+			_, pid := d.ctrl.UnitStateAndPID(ctx, inst.unit)
 			st.Instances = append(st.Instances, InstanceStatus{
 				ID:        inst.id,
 				Unit:      inst.unit,
 				ReleaseID: inst.releaseID,
-				PID:       d.ctrl.MainPID(ctx, inst.unit),
+				PID:       pid,
 				Port:      inst.port,
 				InFlight:  inst.backend.InFlight(),
 				State:     "active",
@@ -742,11 +792,12 @@ func (d *Daemon) Status(ctx context.Context) StatusResponse {
 		}
 		for _, inst := range drainingCopy {
 			if inst.service == web.Name {
+				_, pid := d.ctrl.UnitStateAndPID(ctx, inst.unit)
 				st.Instances = append(st.Instances, InstanceStatus{
 					ID:        inst.id,
 					Unit:      inst.unit,
 					ReleaseID: inst.releaseID,
-					PID:       d.ctrl.MainPID(ctx, inst.unit),
+					PID:       pid,
 					Port:      inst.port,
 					InFlight:  inst.backend.InFlight(),
 					State:     "draining",
@@ -760,15 +811,16 @@ func (d *Daemon) Status(ctx context.Context) StatusResponse {
 	for _, worker := range d.spec.Workers {
 		st := ServiceStatus{Mode: config.ModeWorker}
 		for _, inst := range workersCopy[worker.Name] {
+			active, pid := d.ctrl.UnitStateAndPID(ctx, inst.unit)
 			state := "active"
-			if !d.ctrl.IsActive(ctx, inst.unit) {
+			if !active {
 				state = "inactive"
 			}
 			st.Instances = append(st.Instances, InstanceStatus{
 				ID:        inst.id,
 				Unit:      inst.unit,
 				ReleaseID: inst.releaseID,
-				PID:       d.ctrl.MainPID(ctx, inst.unit),
+				PID:       pid,
 				State:     state,
 				StartedAt: inst.startedAt.Format(time.RFC3339),
 			})
@@ -818,11 +870,17 @@ func (d *Daemon) shutdownAll() {
 		wg.Add(1)
 		go func(s *proxy.Server) {
 			defer wg.Done()
-			_ = s.Shutdown(shutCtx)
+			if err := s.Shutdown(shutCtx); err != nil {
+				slog.Warn("daemon: web proxy shutdown incomplete", "addr", s.Addr, "error", err)
+			}
 		}(srv)
 	}
 	wg.Wait()
 	cancel()
+
+	// 等待进行中的部署流程结束，确保全部已拉起的受管实例都能被纳管停机。
+	d.deployMu.Lock()
+	defer d.deployMu.Unlock()
 
 	d.mu.Lock()
 	var webList []*webInstance
@@ -836,11 +894,15 @@ func (d *Daemon) shutdownAll() {
 	d.mu.Unlock()
 
 	for _, inst := range webList {
-		_ = d.ctrl.Stop(context.Background(), inst.unit)
+		if err := d.ctrl.Stop(context.Background(), inst.unit); err != nil {
+			slog.Warn("daemon: stop web unit on shutdown failed", "unit", inst.unit, "error", err)
+		}
 		d.cleanupInstanceFiles(inst.id)
 	}
 	for _, inst := range workerList {
-		_ = d.ctrl.Stop(context.Background(), inst.unit)
+		if err := d.ctrl.Stop(context.Background(), inst.unit); err != nil {
+			slog.Warn("daemon: stop worker unit on shutdown failed", "unit", inst.unit, "error", err)
+		}
 		d.cleanupInstanceFiles(inst.id)
 	}
 	d.drainWG.Wait()
@@ -864,7 +926,8 @@ func (d *Daemon) updatePublicSymlink(releaseDir string) {
 		return
 	}
 	destPublic := filepath.Join(d.spec.AppDir, "public")
-	if err := replaceSymlink(destPublic, srcPublic); err != nil {
+	target := filepath.Join(d.currentLinkPath(), "public")
+	if err := replaceSymlink(destPublic, target); err != nil {
 		slog.Warn("daemon: update public symlink failed", "dest", destPublic, "error", err)
 	}
 }
@@ -964,52 +1027,57 @@ func reserveLocalPort() (int, error) {
 }
 
 func replaceSymlink(linkPath, target string) error {
-	if err := os.MkdirAll(filepath.Dir(linkPath), 0o750); err != nil {
-		return err
-	}
 	tmpLink := fmt.Sprintf("%s.tmp.%d", linkPath, time.Now().UnixNano())
 	if err := os.Symlink(target, tmpLink); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpLink, linkPath); err == nil {
 		return nil
-	}
-	_ = os.RemoveAll(linkPath)
-	if err := os.Rename(tmpLink, linkPath); err != nil {
+	} else if info, statErr := os.Lstat(linkPath); statErr == nil && info.IsDir() {
+		slog.Warn("daemon: replacing existing directory with symlink", "path", linkPath, "target", target)
+		if rmErr := os.RemoveAll(linkPath); rmErr != nil {
+			_ = os.Remove(tmpLink)
+			return rmErr
+		}
+		if retryErr := os.Rename(tmpLink, linkPath); retryErr != nil {
+			_ = os.Remove(tmpLink)
+			return retryErr
+		}
+		return nil
+	} else {
 		_ = os.Remove(tmpLink)
 		return err
 	}
-	return nil
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, ".tmp-*")
+	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
 		return err
 	}
 	tmpPath := f.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmpPath)
 		return err
 	}
 	if err := f.Chmod(perm); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmpPath)
 		return err
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
 		return err
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
 		return err
 	}
+	committed = true
 	return nil
 }
 

@@ -143,4 +143,77 @@ services:
 	if _, err := LoadWithTarget(cfgPath, "bad-jump"); err == nil {
 		t.Fatal("expected error for proxy_jump containing whitespace")
 	}
+
+	// 目标名非法路径穿越应直接拒绝。
+	if _, err := LoadWithTarget(cfgPath, "../etc"); err == nil {
+		t.Fatal("expected error for invalid target name containing path traversal")
+	}
+}
+
+func TestConfigForHostEnvIsolationAndNewlineRejection(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "laravel-deploy.yaml")
+	baseYAML := `app: demo
+services:
+  web:
+    mode: web
+    listen: 127.0.0.1:8080
+    env:
+      SHARED: base
+`
+	if err := os.WriteFile(cfgPath, []byte(baseYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prodDir := filepath.Join(dir, "deploy", "targets", "prod")
+	if err := os.MkdirAll(prodDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetYAML := `hosts:
+  - name: web-1
+    host: deploy@10.0.0.11
+    services: [web]
+    overrides:
+      web:
+        env:
+          NODE_ID: node-1
+  - name: web-2
+    host: deploy@10.0.0.12
+    services: [web]
+    overrides:
+      web:
+        env:
+          NODE_ID: node-2
+`
+	if err := os.WriteFile(filepath.Join(prodDir, "laravel-deploy.yaml"), []byte(targetYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadWithTarget(cfgPath, "prod")
+	if err != nil {
+		t.Fatalf("LoadWithTarget failed: %v", err)
+	}
+	hosts, err := cfg.ResolveHosts("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, err := cfg.ConfigForHost(hosts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := cfg.ConfigForHost(hosts[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c1.Services["web"].Env["NODE_ID"] != "node-1" || c2.Services["web"].Env["NODE_ID"] != "node-2" || cfg.Services["web"].Env["NODE_ID"] != "" {
+		t.Fatalf("env override leaked across hosts: base=%v c1=%v c2=%v", cfg.Services["web"].Env, c1.Services["web"].Env, c2.Services["web"].Env)
+	}
+
+	// 环境变量值含换行符时应被校验拒绝。
+	badEnvPath := filepath.Join(dir, "bad-env.yaml")
+	if err := os.WriteFile(badEnvPath, []byte("app: demo\nservices:\n  web:\n    mode: web\n    listen: 127.0.0.1:8080\n    env:\n      FOO: \"a\\nb\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(badEnvPath); err == nil {
+		t.Fatal("expected error for newline in service env value")
+	}
 }

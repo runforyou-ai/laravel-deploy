@@ -215,6 +215,9 @@ func TestStatusExecLogsAndDoctorWithProxyJump(t *testing.T) {
 	if err := d.RemoteLogs(ctx, cfg, "", false, 50); err != nil {
 		t.Fatalf("RemoteLogs failed: %v", err)
 	}
+	if err := d.RemoteLogs(ctx, cfg, "", false, 0); err == nil {
+		t.Fatal("expected error for non-positive log lines")
+	}
 	for _, c := range runner.calls {
 		if strings.Contains(c.cmd, "sudo") {
 			t.Fatalf("status/exec/logs must not invoke sudo: %s", c.cmd)
@@ -230,7 +233,7 @@ func TestStatusExecLogsAndDoctorWithProxyJump(t *testing.T) {
 		if chk.Name == "SSH 跳板机" && chk.Status == DoctorPass {
 			foundJump = true
 		}
-		if chk.Name == "控制面免 sudo 通道" && chk.Status == DoctorPass {
+		if chk.Name == "控制面 Unix Socket 通道" && chk.Status == DoctorPass {
 			foundSocket = true
 		}
 	}
